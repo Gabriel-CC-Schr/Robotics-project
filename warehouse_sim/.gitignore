@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.backup
+*.with_overhead
+.DS_Store
