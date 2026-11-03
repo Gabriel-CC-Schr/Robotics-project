@@ -1,6 +1,6 @@
 # Warehouse environment — ROS 2 Jazzy / Gazebo Harmonic
 
-A **20 × 20 m warehouse**, with realistic *primitive-built* industrial racks (posts, steel beams, decks, stored cartons), pallet loads, perimeter walls, pickup and delivery floor zones, and two test worlds. This package is a **first engineering prototype**, not a photorealistic final asset or a proven TIAGo/Nav2 demonstration.
+A **20 × 20 m warehouse**, with realistic _primitive-built_ industrial racks (posts, steel beams, decks, stored cartons), pallet loads, perimeter walls, pickup and delivery floor zones, and two test worlds. This package is a **first engineering prototype**, not a photorealistic final asset or a proven TIAGo/Nav2 demonstration.
 
 ## Contents
 
@@ -37,7 +37,7 @@ Expect named models including `architecture`, `rack_01` through `rack_08`, `stat
 4. Inspect the named collections and save as `warehouse.blend`.
 5. Edit the underlying `build_warehouse.py` configuration to change **both** Blender and Gazebo in sync; modifying only Blender will not update the Gazebo SDF automatically.
 
-**Important:** The Blender scene is a companion *visualization and editing starting point*. The supplied Gazebo world uses native SDF box geometries for lightweight visuals and collision. The scene is **not** exported as a mesh by this package. If you remodel assets in Blender, you'll need to export the changed meshes and update the SDF references and collision shapes appropriately. This avoids falsely claiming that Blender models automatically transfer to Gazebo.
+**Important:** The Blender scene is a companion _visualization and editing starting point_. The supplied Gazebo world uses native SDF box geometries for lightweight visuals and collision. The scene is **not** exported as a mesh by this package. If you remodel assets in Blender, you'll need to export the changed meshes and update the SDF references and collision shapes appropriately. This avoids falsely claiming that Blender models automatically transfer to Gazebo.
 
 ## Geometry and navigation design
 
@@ -53,3 +53,13 @@ Expect named models including `architecture`, `rack_01` through `rack_08`, `stat
 ## Sharing between machines
 
 Transfer the whole `warehouse_sim` folder through Blue (SCP) or your team repository. Relative files stay together. Do not copy only a screenshot or a Blender `.blend` file and expect Gazebo to work.
+
+## You can run jarvis
+
+```bash
+source ~/.bashrc    ### this works on Gabriel computer
+
+jarvis
+
+jarvis obstacle
+```
