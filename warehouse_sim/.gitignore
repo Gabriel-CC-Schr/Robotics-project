@@ -3,3 +3,6 @@ __pycache__/
 *.backup
 *.with_overhead
 .DS_Store
+build/
+install/
+log/
