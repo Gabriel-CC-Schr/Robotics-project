@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+print("This is running\n")
+
+
 ROOT = Path(__file__).resolve().parents[1]
 WORLD_DIR = ROOT / 'worlds'
 WORLD_DIR.mkdir(parents=True, exist_ok=True)
@@ -128,6 +131,6 @@ def world_file(filename, demo=False):
     return target
 
 if __name__=='__main__':
-    print('Created:',world_file('warehouse.sdf'))
-    print('Created:',world_file('warehouse_obstacle_demo.sdf',demo=True))
-    print('Geometry parts:',len(OBJECTS))
+    print('Created:',world_file('warehouse.sdf\n'))
+    print('Created:',world_file('warehouse_obstacle_demo.sdf\n',demo=True))
+    print('Geometry parts:',len(OBJECTS), '\n')
