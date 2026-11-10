@@ -99,6 +99,10 @@ def world_file(filename, demo=False):
                       ('gz-sim-user-commands-system','gz::sim::systems::UserCommands'),
                       ('gz-sim-scene-broadcaster-system','gz::sim::systems::SceneBroadcaster')]:
         ET.SubElement(world,'plugin',{'filename':lib,'name':name})
+    # Robot lidar/camera and IMU only publish if the world loads these systems.
+    sensors=ET.SubElement(world,'plugin',{'filename':'gz-sim-sensors-system','name':'gz::sim::systems::Sensors'})
+    _txt(sensors,'render_engine','ogre2')
+    ET.SubElement(world,'plugin',{'filename':'gz-sim-imu-system','name':'gz::sim::systems::Imu'})
     _txt(world,'gravity','0 0 -9.8')
     light=ET.SubElement(world,'light',{'type':'directional','name':'sun'})
     _txt(light,'pose','0 0 15 0 0 0')

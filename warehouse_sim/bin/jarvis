@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# jarvis - launch the warehouse simulation on Ubuntu.
+# Run `jarvis help` for usage. Install with warehouse_sim/bin/install.sh.
+set -eo pipefail
+
+SIM_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+WORLDS="$SIM_DIR/worlds"
+IMAGE=warehouse-ridgeback
+MAMBA_ENV="${JARVIS_MAMBA_ENV:-gz-harmonic}"
+export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$HOME/micromamba}"
+
+usage() {
+    cat <<EOF
+Usage: jarvis [--ogre] [command]
+
+Commands:
+  (none)               Open the baseline warehouse world in Gazebo
+  obstacle             Open the warehouse with the obstacle cart
+  ridgeback [obstacle] [args]
+                       Spawn the Clearpath robot (config/robot.yaml) via Docker.
+                       args: x:= y:= yaw:= rviz:=true (default: pickup zone A)
+  models               List models in the running simulation (second terminal)
+  build                Regenerate the SDF worlds and geometry manifest
+  backend              Print which Gazebo backend would be used
+  help                 Show this help
+
+Options:
+  --ogre               Use the ogre render engine (needed on some lab machines)
+
+Environment:
+  JARVIS_BACKEND=ros|mamba|docker   Force a backend (default: auto-detect)
+  JARVIS_RENDER=ogre                Same as --ogre
+  JARVIS_MAMBA_ENV=name             micromamba env with Gazebo (default: gz-harmonic)
+EOF
+}
+
+die() { echo "jarvis: $*" >&2; exit 1; }
+
+find_micromamba() {
+    local exe
+    for exe in "${MAMBA_EXE:-}" "$(command -v micromamba 2>/dev/null || true)" "$HOME/.local/bin/micromamba"; do
+        [ -n "$exe" ] && [ -x "$exe" ] && { echo "$exe"; return 0; }
+    done
+    return 1
+}
+
+mamba_env_exists() {
+    local exe
+    exe="$(find_micromamba)" || return 1
+    "$exe" env list 2>/dev/null | awk '{print $1}' | grep -qx "$MAMBA_ENV"
+}
+
+detect_backend() {
+    if [ -n "${JARVIS_BACKEND:-}" ]; then
+        case "$JARVIS_BACKEND" in
+            ros|mamba|docker) echo "$JARVIS_BACKEND"; return ;;
+            *) die "unknown JARVIS_BACKEND '$JARVIS_BACKEND' (use ros, mamba or docker)" ;;
+        esac
+    fi
+    if [ -f /opt/ros/jazzy/setup.bash ]; then echo ros
+    elif mamba_env_exists; then echo mamba
+    elif command -v docker >/dev/null 2>&1; then echo docker
+    else die "no Gazebo found. Run $SIM_DIR/bin/install.sh first."
+    fi
+}
+
+ensure_image() {
+    command -v docker >/dev/null 2>&1 || die "docker is not installed. Run: $SIM_DIR/bin/install.sh --docker"
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        docker build -t "$IMAGE" "$SIM_DIR/docker"
+    fi
+}
+
+# Run a gz command (with its arguments) using the selected backend.
+run_gz() {
+    case "$BACKEND" in
+        ros)
+            # setup.bash references unset variables, so it can't run under `set -u`.
+            # shellcheck disable=SC1091
+            source /opt/ros/jazzy/setup.bash
+            exec gz "$@"
+            ;;
+        mamba)
+            exec "$(find_micromamba)" run -n "$MAMBA_ENV" gz "$@"
+            ;;
+        docker)
+            ensure_image
+            xhost +local:docker >/dev/null 2>&1 || true
+            local gpu=() tty=(-i)
+            [ -e /dev/dri ] && gpu=(--device /dev/dri)
+            [ -t 0 ] && tty=(-it)
+            exec docker run --rm "${tty[@]}" \
+                --net host \
+                -e DISPLAY="${DISPLAY:-:0}" \
+                -e QT_X11_NO_MITSHM=1 \
+                -v /tmp/.X11-unix:/tmp/.X11-unix:rw \
+                -v "$SIM_DIR":/warehouse_sim:ro \
+                "${gpu[@]}" \
+                "$IMAGE" \
+                bash -c 'source /opt/ros/jazzy/setup.bash && exec gz "$@"' gz "$@"
+            ;;
+    esac
+}
+
+refuse_if_running() {
+    if pgrep -f 'gz sim' >/dev/null 2>&1; then
+        die "a Gazebo simulation is already running. Close it first (only one world at a time)."
+    fi
+}
+
+launch_world() {
+    local world="$1" world_path
+    refuse_if_running
+    world_path="$WORLDS/$world"
+    [ -f "$world_path" ] || die "world not found: $world_path"
+    [ "$BACKEND" = docker ] && world_path="/warehouse_sim/worlds/$world"
+    local args=(sim -r)
+    [ "$RENDER" = ogre ] && args+=(--render-engine ogre)
+    echo "jarvis: opening $world with the $BACKEND backend"
+    run_gz "${args[@]}" "$world_path"
+}
+
+RENDER="${JARVIS_RENDER:-}"
+ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --ogre) RENDER=ogre ;;
+        -h|--help) ARGS+=(help) ;;
+        *) ARGS+=("$arg") ;;
+    esac
+done
+set -- "${ARGS[@]}"
+
+case "${1:-}" in
+    help)
+        usage
+        ;;
+    ""|warehouse)
+        BACKEND="$(detect_backend)"
+        launch_world warehouse.sdf
+        ;;
+    obstacle)
+        BACKEND="$(detect_backend)"
+        launch_world warehouse_obstacle_demo.sdf
+        ;;
+    ridgeback)
+        refuse_if_running
+        shift
+        world=warehouse
+        if [ "${1:-}" = obstacle ]; then world=warehouse_obstacle_demo; shift; fi
+        command -v docker >/dev/null 2>&1 || die "docker is not installed. Run: $SIM_DIR/bin/install.sh --docker"
+        exec "$SIM_DIR/docker/run_ridgeback.sh" "$world" "$@"
+        ;;
+    models)
+        BACKEND="$(detect_backend)"
+        run_gz model --list
+        ;;
+    build)
+        exec python3 "$SIM_DIR/scripts/gazebo/scripts/build_warehouse.py"
+        ;;
+    backend)
+        detect_backend
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+esac

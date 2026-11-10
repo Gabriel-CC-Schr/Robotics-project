@@ -9,25 +9,7 @@ A **20 × 20 m warehouse**, with realistic _primitive-built_ industrial racks (p
 - `scripts/build_warehouse.py` — standard-library Python generator. Run it to regenerate the SDF worlds and manifest.
 - `scripts/build_in_blender.py` — Blender Python script to rebuild an **editable** visual scene from the manifest; generates geometry in the open Blender session, not a prebuilt `.blend` binary.
 - `geometry_manifest.json` — dimensions, positions and colors common to both Blender and Gazebo.
-
-## Run on Ubuntu lab machine
-
-Copy the entire `warehouse_sim` directory to your Ubuntu home folder, e.g. `~/robotics_project/warehouse_sim/`. Then:
-
-```bash
-source /opt/ros/jazzy/setup.bash
-gz sim -r --render-engine ogre ~/robotics_project/warehouse_sim/worlds/warehouse.sdf
-```
-
-The `--render-engine ogre` argument was required to render the scene on your college lab computer. Don't launch both worlds at the same time.
-
-After launch, in a **second** terminal:
-
-```bash
-gz model --list
-```
-
-Expect named models including `architecture`, `rack_01` through `rack_08`, `station_pickup_A`, `station_delivery_B`, and pallet groups. The server should run without needing external meshes or model paths.
+  Expect named models including `architecture`, `rack_01` through `rack_08`, `station_pickup_A`, `station_delivery_B`, and pallet groups. The server should run without needing external meshes or model paths.
 
 ## Working in Blender on Windows 11
 
@@ -54,12 +36,92 @@ Expect named models including `architecture`, `rack_01` through `rack_08`, `stat
 
 Transfer the whole `warehouse_sim` folder through Blue (SCP) or your team repository. Relative files stay together. Do not copy only a screenshot or a Blender `.blend` file and expect Gazebo to work.
 
-## You can run jarvis
+## Sharing changes with git (pull, commit, push)
+
+The team repository is [Gabriel-CC-Schr/Robotics-project](https://github.com/Gabriel-CC-Schr/Robotics-project). Work happens on the `warehouse-sim` branch and is merged into `main` through pull requests.
+
+First time only, get a copy of the repository and set your name:
 
 ```bash
-source ~/.bashrc    ### this works on Gabriel computer
+git clone https://github.com/Gabriel-CC-Schr/Robotics-project.git
+cd Robotics-project
+git checkout warehouse-sim
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+```
 
-jarvis
+Every time you work:
 
-jarvis obstacle
+```bash
+# 1. Pull: get everyone else's latest changes before you start
+git checkout warehouse-sim
+git pull
+
+# 2. Make your changes, then check what changed
+git status
+git diff
+
+# 3. Commit: stage the files and describe the change
+git add warehouse_sim/            # or list specific files
+git commit -m "Short description of what you changed"
+
+# 4. Push: send your commit to GitHub
+git push
+```
+
+Then, to get the changes into `main`, open a pull request from `warehouse-sim` into `main` on GitHub (**Pull requests > New pull request**), or run `gh pr create --base main --head warehouse-sim`.
+
+Tips:
+
+- Always `git pull` before you start and again right before you push. If `git push` is rejected, someone pushed first: run `git pull`, fix any conflicts it reports, then `git push` again.
+- If `git pull` reports a conflict, open the listed files, keep the right version between the `<<<<<<<` and `>>>>>>>` markers, delete the markers, then `git add <file>` and `git commit`.
+- Don't commit generated or personal files: build outputs (`build/`, `install/`, `log/`), `__pycache__/`, or large `.blend` files unless the team agrees.
+- If your work is unfinished but you need to pull, save it temporarily with `git stash`, run `git pull`, then `git stash pop`.
+
+## Quick start (Ubuntu)
+
+Clone the repo (or copy the whole `warehouse_sim` folder) anywhere, then from the repo root:
+
+```bash
+./warehouse_sim/bin/install.sh        # once: installs Gazebo and the jarvis command
+source ~/.bashrc
+
+jarvis                     # baseline warehouse
+jarvis obstacle            # warehouse with the obstacle cart
+jarvis --ogre              # add --render-engine ogre (needed on the college lab computers)
+jarvis models              # in a second terminal: list models in the running sim
+jarvis ridgeback           # the robot from config/robot.yaml in the warehouse (see "Running the robot")
+jarvis build               # regenerate the SDF worlds and geometry manifest
+jarvis help
+```
+
+`install.sh` is safe to re-run. On Ubuntu 24.04 it installs ROS 2 Jazzy and Gazebo Harmonic from apt (sudo required). On other Ubuntu versions, which have no Jazzy packages, it installs Gazebo Harmonic into a micromamba env named `gz-harmonic`. Add `--docker` to also install Docker and build the Ridgeback image used by `jarvis ridgeback`, or `--no-deps` to only install the `jarvis` command.
+
+`jarvis` picks the first Gazebo it finds: `/opt/ros/jazzy`, then the `gz-harmonic` micromamba env, then Docker. Force one with `JARVIS_BACKEND=ros|mamba|docker`, and check the choice with `jarvis backend`. Only one world can run at a time; `jarvis` refuses to start a second one.
+
+### Running the robot
+
+`jarvis ridgeback` runs the Clearpath robot described in `config/robot.yaml` (a Ridgeback `r100` with a Hokuyo 2D lidar). It runs in Docker because the Clearpath simulator packages are only available for ROS 2 Jazzy on Ubuntu 24.04. Install Docker and build the image once with `./warehouse_sim/bin/install.sh --docker`.
+
+```bash
+jarvis ridgeback                     # robot in the baseline warehouse
+jarvis ridgeback obstacle            # robot in the obstacle world
+jarvis ridgeback x:=-4.0 y:=0.0 yaw:=0.0 rviz:=true   # custom spawn pose, open RViz
+```
+
+The robot spawns in pickup zone A at (0, -7.65), facing the delivery zone, because the centre of the map is blocked by the cart in the obstacle world. Its ROS topics live under `/r100_0000/`, for example `sensors/lidar2d_0/scan`, `sensors/imu_0/data` and `platform/odom`. To drive it from a second terminal:
+
+```bash
+docker exec -it ridgeback-sim bash -c "source /opt/ros/jazzy/setup.bash && \
+  ros2 topic pub -r 10 /r100_0000/cmd_vel geometry_msgs/msg/TwistStamped '{twist: {linear: {x: 0.5}}}'"
+```
+
+To change the robot (sensors, platform), edit `config/robot.yaml`; it is read on every launch. The launch file is `launch/ridgeback_warehouse.launch.py`.
+
+Without jarvis, the equivalent manual command is:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+gz sim -r --render-engine ogre warehouse_sim/worlds/warehouse.sdf
+gz model --list            # in a second terminal
 ```
