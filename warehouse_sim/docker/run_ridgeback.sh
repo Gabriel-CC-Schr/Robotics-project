@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Usage: run_ridgeback.sh [warehouse|warehouse_obstacle_demo]
+# Usage: run_ridgeback.sh [warehouse|warehouse_obstacle_demo] [launch args...]
 # Builds the image on first use, then launches the Clearpath robot from
 # config/robot.yaml inside the chosen warehouse world.
+# Extra args go to launch/ridgeback_warehouse.launch.py, e.g. x:=2.0 rviz:=true
 set -e
 SIM_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=warehouse-ridgeback
 WORLD="${1:-warehouse}"
+shift || true
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker build -t "$IMAGE" "$SIM_DIR/docker"
@@ -25,13 +27,13 @@ exec docker run --rm "${TTY_ARGS[@]}" \
     --net host \
     -e DISPLAY="$DISPLAY" \
     -e QT_X11_NO_MITSHM=1 \
-    -e GZ_SIM_RESOURCE_PATH=/warehouse_sim/worlds \
     -v /tmp/.X11-unix:/tmp/.X11-unix:rw \
     -v "$SIM_DIR":/warehouse_sim:ro \
     "${GPU_ARGS[@]}" \
     "$IMAGE" \
-    bash -c "source /opt/ros/jazzy/setup.bash && \
+    bash -c 'source /opt/ros/jazzy/setup.bash && \
              mkdir -p /root/clearpath && \
              cp /warehouse_sim/config/robot.yaml /root/clearpath/robot.yaml && \
-             ros2 launch clearpath_gz simulation.launch.py \
-                 setup_path:=/root/clearpath world:=$WORLD"
+             exec ros2 launch /warehouse_sim/launch/ridgeback_warehouse.launch.py \
+                 setup_path:=/root/clearpath/ "$@"' \
+    bash "world:=$WORLD" "$@"

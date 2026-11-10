@@ -1,0 +1,10 @@
+# Station poses in the map frame: [x, y, yaw]. Must match the colored floor
+# zones in warehouse_gazebo/scripts/build_warehouse.py.
+/**:
+  ros__parameters:
+    station_names: [pickup_A, delivery_B]
+    station_poses: [0.0, -7.65, -1.5708,
+                    0.0,  7.65,  1.5708]
+    # AMCL needs a starting guess. Must match the spawn pose in sim.launch.py.
+    publish_initial_pose: true
+    initial_pose: [0.0, -5.5, 1.5708]
