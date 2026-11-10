@@ -1,0 +1,10 @@
+# Drive to a pickup station, then to a drop-off station.
+# Station names are defined in warehouse_mission/config/stations.yaml.
+string pickup     # e.g. "pickup_A"
+string dropoff    # e.g. "delivery_B"
+---
+bool success
+string message
+---
+string phase              # "to_pickup" | "at_pickup" | "to_dropoff"
+float32 distance_remaining
