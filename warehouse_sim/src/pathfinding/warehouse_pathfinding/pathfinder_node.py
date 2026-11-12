@@ -1,0 +1,496 @@
+"""pathfinder: A* path planning + path following, with blackout zones.
+
+A drop-in replacement for Nav2's navigate_to_pose: it serves the same action
+(nav2_msgs/action/NavigateToPose), so warehouse_mission's mission_manager and
+`ros2 action send_goal` work unchanged. Runs in the robot namespace
+(/r100_0000), so all names below are relative.
+
+Inputs
+  map                       nav_msgs/OccupancyGrid  (map_server, from localization)
+  sensors/lidar2d_0/scan    sensor_msgs/LaserScan   (live obstacles + safety stop)
+  tf  map -> base_link      (AMCL)
+  /goal_pose                geometry_msgs/PoseStamped (RViz "2D Goal Pose" button)
+Outputs
+  cmd_vel                   geometry_msgs/TwistStamped
+  plan                      nav_msgs/Path
+  blackout_zones            visualization_msgs/MarkerArray
+  pathfinding/costmap       nav_msgs/OccupancyGrid  (what the planner sees)
+  initialpose               geometry_msgs/PoseWithCovarianceStamped (once, optional)
+Action server
+  navigate_to_pose          nav2_msgs/action/NavigateToPose
+"""
+import math
+import threading
+import time
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import (Point, PoseStamped, PoseWithCovarianceStamped,
+                               TwistStamped)
+from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import OccupancyGrid, Path
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.duration import Duration
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
+                       qos_profile_sensor_data)
+from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformException, TransformListener
+from visualization_msgs.msg import Marker, MarkerArray
+
+from .planner import (GridMap, build_cost_grid, densify, downsample_occupancy,
+                      path_length, plan)
+from .zones import load_zones
+
+
+def yaw_of(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def clamp(v, lim):
+    return max(-lim, min(lim, v))
+
+
+class Pathfinder(Node):
+    def __init__(self):
+        super().__init__('pathfinder')
+        p = self.declare_parameter
+        p('world', 'ours')                      # key in the zones file
+        p('zones_file', '')
+        p('map_frame', 'map')
+        p('base_frame', 'base_link')
+        p('plan_resolution', 0.10)              # m; map is max-pooled to this
+        p('robot_radius', 0.45)                 # m; centre may not get closer to obstacles
+        p('safety_margin', 0.60)                # m; extra soft cost band beyond robot_radius
+        p('unknown_is_free', False)
+        p('holonomic', True)                    # Ridgeback can strafe
+        p('max_linear_speed', 0.5)
+        p('max_angular_speed', 1.0)
+        p('lookahead', 0.6)
+        p('xy_goal_tolerance', 0.15)
+        p('yaw_goal_tolerance', 0.15)
+        p('stop_distance', 0.55)                # m from base_link: lidar safety stop
+        # Half length/width (m) of a box around base_link whose lidar hits are
+        # dropped: the simulated lidar is 360 deg and sees the robot's own body.
+        p('self_filter', [0.45, 0.40])
+        # Lidar hits farther than this are not used for PLANNING (they still
+        # trigger replans/safety stops when the robot gets near them). Far hits
+        # are the ones most often misplaced by a small localization error.
+        p('lidar_plan_range', 4.0)
+        p('obstacle_check_ahead', 2.5)          # m of path checked against the lidar
+        p('replan_timeout', 20.0)               # s without a valid path -> abort
+        p('control_rate', 10.0)
+        p('publish_initial_pose', False)
+        p('initial_pose', [0.0, 0.0, 0.0])
+        self.P = lambda name: self.get_parameter(name).value
+
+        self.zones = load_zones(self.P('zones_file'), self.P('world'))
+        self.get_logger().info(
+            f'{len(self.zones)} blackout zone(s) for world "{self.P("world")}": '
+            + ', '.join(z.name for z in self.zones))
+
+        self.lock = threading.Lock()
+        self.grid = None          # GridMap at plan resolution
+        self.static_cost = None
+        self.scan_xy = np.zeros((0, 2))   # latest lidar hits, map frame
+        self.scan_robot = np.zeros((0, 2))  # latest lidar hits, base frame
+        self.active = False
+
+        cb = ReentrantCallbackGroup()
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        self.create_subscription(OccupancyGrid, 'map', self.on_map, latched, callback_group=cb)
+        self.create_subscription(LaserScan, 'sensors/lidar2d_0/scan', self.on_scan,
+                                 qos_profile_sensor_data, callback_group=cb)
+        self.create_subscription(PoseStamped, '/goal_pose', self.on_rviz_goal, 10, callback_group=cb)
+        self.cmd_pub = self.create_publisher(TwistStamped, 'cmd_vel', 10)
+        self.path_pub = self.create_publisher(Path, 'plan', latched)
+        self.zone_pub = self.create_publisher(MarkerArray, 'blackout_zones', latched)
+        self.cost_pub = self.create_publisher(OccupancyGrid, 'pathfinding/costmap', latched)
+
+        self.server = ActionServer(self, NavigateToPose, 'navigate_to_pose', self.execute,
+                                   goal_callback=self.on_goal,
+                                   cancel_callback=lambda _: CancelResponse.ACCEPT,
+                                   callback_group=cb)
+        self.self_client = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=cb)
+
+        if self.P('publish_initial_pose'):
+            self.init_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+            self.init_timer = self.create_timer(2.0, self.publish_initial_pose, callback_group=cb)
+        self.create_timer(2.0, self.publish_zones, callback_group=cb)
+        self.get_logger().info('Waiting for the map...')
+
+    # ------------------------------------------------------------- inputs
+    def on_map(self, msg):
+        info = msg.info
+        fine = np.array(msg.data, dtype=np.int8).reshape(info.height, info.width)
+        factor = max(1, int(round(self.P('plan_resolution') / info.resolution)))
+        grid = GridMap(downsample_occupancy(fine, factor), info.resolution * factor,
+                       info.origin.position.x, info.origin.position.y)
+        t0 = time.time()
+        cost = self.make_cost(grid)
+        with self.lock:
+            self.grid, self.static_cost = grid, cost
+        self.get_logger().info(
+            f'Map {info.width}x{info.height} @ {info.resolution:.3f} m -> planning grid '
+            f'{grid.shape[1]}x{grid.shape[0]} @ {grid.res:.2f} m ({time.time() - t0:.2f}s)')
+        self.publish_costmap(grid, cost)
+
+    def make_cost(self, grid, extra=None):
+        return build_cost_grid(grid, self.zones, extra_obstacles=extra,
+                               robot_radius=self.P('robot_radius'),
+                               safety_margin=self.P('safety_margin'),
+                               unknown_is_free=self.P('unknown_is_free'))
+
+    def on_scan(self, msg):
+        r = np.asarray(msg.ranges, dtype=np.float32)
+        a = msg.angle_min + np.arange(len(r)) * msg.angle_increment
+        ok = np.isfinite(r) & (r > msg.range_min) & (r < min(msg.range_max, 8.0))
+        r, a = r[ok], a[ok]
+        pts = np.stack([r * np.cos(a), r * np.sin(a)], axis=1)
+        try:
+            t_base = self.tf_buffer.lookup_transform(self.P('base_frame'), msg.header.frame_id, Time())
+            t_map = self.tf_buffer.lookup_transform(self.P('map_frame'), msg.header.frame_id, Time())
+        except TransformException:
+            return
+        robot = self._apply(t_base, pts)
+        hx, hy = self.P('self_filter')
+        outside = (np.abs(robot[:, 0]) > hx) | (np.abs(robot[:, 1]) > hy)
+        self.scan_robot = robot[outside]
+        self.scan_xy = self._apply(t_map, pts[outside])
+
+    @staticmethod
+    def _apply(tf, pts):
+        tr, q = tf.transform.translation, tf.transform.rotation
+        yaw = yaw_of(q)
+        c, s = math.cos(yaw), math.sin(yaw)
+        x = c * pts[:, 0] - s * pts[:, 1] + tr.x
+        y = s * pts[:, 0] + c * pts[:, 1] + tr.y
+        return np.stack([x, y], axis=1)
+
+    def on_rviz_goal(self, msg):
+        if not self.self_client.wait_for_server(timeout_sec=1.0):
+            return
+        self.get_logger().info('Goal from RViz')
+        self.self_client.send_goal_async(NavigateToPose.Goal(pose=msg))
+
+    # ------------------------------------------------------------- helpers
+    def robot_pose(self):
+        try:
+            t = self.tf_buffer.lookup_transform(self.P('map_frame'), self.P('base_frame'), Time(),
+                                                timeout=Duration(seconds=0.2))
+        except TransformException:
+            return None
+        tr = t.transform.translation
+        return tr.x, tr.y, yaw_of(t.transform.rotation)
+
+    def lidar_mask(self, grid, robot_xy=None):
+        """Lidar hits as a boolean grid (live obstacles, e.g. the red cart)."""
+        mask = np.zeros(grid.shape, dtype=bool)
+        pts = self.scan_xy
+        if len(pts) and robot_xy is not None:
+            d = np.hypot(pts[:, 0] - robot_xy[0], pts[:, 1] - robot_xy[1])
+            pts = pts[d < self.P('lidar_plan_range')]
+        if len(pts):
+            rows = np.floor((pts[:, 1] - grid.oy) / grid.res).astype(int)
+            cols = np.floor((pts[:, 0] - grid.ox) / grid.res).astype(int)
+            ok = (rows >= 0) & (rows < grid.shape[0]) & (cols >= 0) & (cols < grid.shape[1])
+            mask[rows[ok], cols[ok]] = True
+        return mask
+
+    def stop(self):
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.P('base_frame')
+        self.cmd_pub.publish(msg)
+
+    def in_blackout(self, x, y):
+        xa, ya = np.array([x]), np.array([y])
+        return next((z.name for z in self.zones if z.contains(xa, ya)[0]), None)
+
+    # ------------------------------------------------------------- action
+    def on_goal(self, goal):
+        pose = goal.pose.pose.position
+        zone = self.in_blackout(pose.x, pose.y)
+        if zone:
+            self.get_logger().error(f'Rejecting goal ({pose.x:.2f}, {pose.y:.2f}): inside blackout zone "{zone}"')
+            return GoalResponse.REJECT
+        if self.active:
+            self.get_logger().warn('Rejecting goal: already navigating (cancel the current one first)')
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+
+    def make_plan(self, start, goal_xy, use_lidar=True):
+        """Returns (points, message, map_only). map_only=True means the live
+        lidar obstacles blocked every route, so the plan ignores them."""
+        with self.lock:
+            grid, static_cost = self.grid, self.static_cost
+        if grid is None:
+            return None, 'no map yet', False
+        sx, sy = start[0], start[1]
+        static_pts, static_msg = plan(grid, static_cost, (sx, sy), goal_xy)
+        pts, msg, map_only = static_pts, static_msg, False
+        if use_lidar:
+            live_cost = self.make_cost(grid, extra=self.lidar_mask(grid, (sx, sy)))
+            self.publish_costmap(grid, live_cost)   # RViz: what the planner sees right now
+            pts, msg = plan(grid, live_cost, (sx, sy), goal_xy)
+            if pts is None and static_pts is not None:
+                # The map has a route but live lidar hits close it. Usually the
+                # robot is mislocalized (hits land in the wrong place) or the
+                # lidar sees the robot itself. Drive the map route; the lidar
+                # safety stop still protects against real obstacles.
+                self.get_logger().warn(
+                    f'Live lidar obstacles block every route from ({sx:.2f}, {sy:.2f}) ({msg}). '
+                    'Following the map-only route; safety stop stays on. '
+                    'If this keeps happening, check the robot pose in RViz (AMCL) and '
+                    'the pathfinding/costmap topic.', throttle_duration_sec=5.0)
+                pts, msg, map_only = static_pts, 'ok (map only)', True
+        if pts is None and static_pts is None:
+            msg = (f'{static_msg}, even on the map alone. The robot thinks it is at '
+                   f'({sx:.2f}, {sy:.2f}): if that is wrong, AMCL is mislocalized (fix with '
+                   f'2D Pose Estimate in RViz); if it is right, that spot or the goal is '
+                   f'cut off on the map (jarvis plan clearpath {sx:.1f} {sy:.1f} '
+                   f'{goal_xy[0]:g} {goal_xy[1]:g} shows it)')
+        if pts:
+            pts = densify(pts, 0.1)
+            self.publish_path(pts)
+        return pts, msg, map_only
+
+    def path_blocked(self, path, idx):
+        """True if a live lidar hit sits within robot_radius of the path ahead."""
+        pts = self.scan_xy
+        if not len(pts):
+            return False
+        ahead, dist = [], 0.0
+        for i in range(idx, len(path) - 1):
+            ahead.append(path[i])
+            dist += math.dist(path[i], path[i + 1])
+            if dist > self.P('obstacle_check_ahead'):
+                break
+        if not ahead:
+            return False
+        a = np.asarray(ahead)
+        d2 = ((pts[:, None, :] - a[None, :, :]) ** 2).sum(axis=2)
+        # 0.8 x radius: tolerate small localization error against static walls
+        return bool((d2.min(axis=1) < (0.8 * self.P('robot_radius')) ** 2).any())
+
+    def too_close(self, vx, vy):
+        """Lidar safety stop: something within stop_distance in the direction of travel."""
+        pts = self.scan_robot
+        speed = math.hypot(vx, vy)
+        if not len(pts) or speed < 1e-3:
+            return False
+        ux, uy = vx / speed, vy / speed
+        near = np.hypot(pts[:, 0], pts[:, 1]) < self.P('stop_distance')
+        ahead = (pts[:, 0] * ux + pts[:, 1] * uy) > 0.0
+        return bool((near & ahead).any())
+
+    def execute(self, handle):
+        self.active = True
+        try:
+            return self._execute(handle)
+        finally:
+            self.stop()
+            self.active = False
+
+    def _execute(self, handle):
+        goal = handle.request.pose.pose
+        gx, gy, gyaw = goal.position.x, goal.position.y, yaw_of(goal.orientation)
+        result = NavigateToPose.Result()
+        fb = NavigateToPose.Feedback()
+        period = 1.0 / self.P('control_rate')
+        started = self.get_clock().now()
+        self.get_logger().info(f'Goal: ({gx:.2f}, {gy:.2f}, {math.degrees(gyaw):.0f} deg)')
+
+        def fail(text):
+            self.get_logger().error(text)
+            handle.abort()
+            if hasattr(result, 'error_msg'):
+                result.error_msg = text
+            return result
+
+        path, idx, last_ok = None, 0, time.time()
+        ignore_blocks_until = 0.0     # after a map-only plan, don't replan on every scan
+        while rclpy.ok():
+            if handle.is_cancel_requested:
+                handle.canceled()
+                self.get_logger().info('Goal canceled')
+                return result
+            pose = self.robot_pose()
+            if pose is None:
+                self.stop()
+                if time.time() - last_ok > self.P('replan_timeout'):
+                    return fail('No map->base_link transform (is AMCL running and localized?)')
+                time.sleep(period)
+                continue
+            x, y, yaw = pose
+
+            # ---- goal reached?
+            d_goal = math.hypot(gx - x, gy - y)
+            if d_goal < self.P('xy_goal_tolerance') and abs(wrap(gyaw - yaw)) < self.P('yaw_goal_tolerance'):
+                self.stop()
+                self.get_logger().info('Goal reached')
+                handle.succeed()
+                return result
+
+            # ---- (re)plan when needed
+            blocked = path is not None and time.time() > ignore_blocks_until \
+                and self.path_blocked(path, idx)
+            if path is None or blocked:
+                if path is not None:
+                    self.get_logger().info('Obstacle on the path, replanning')
+                    self.stop()
+                path, msg, map_only = self.make_plan(pose, (gx, gy))
+                idx = 0
+                if map_only:
+                    ignore_blocks_until = time.time() + 3.0
+                if path is None:
+                    self.stop()
+                    if time.time() - last_ok > self.P('replan_timeout'):
+                        return fail(f'Planning failed: {msg}')
+                    self.get_logger().warn(f'Planning failed ({msg}), retrying', throttle_duration_sec=2.0)
+                    time.sleep(1.0)
+                    continue
+                last_ok = time.time()
+                self.get_logger().info(f'Path from ({x:.2f}, {y:.2f}): {path_length(path):.1f} m ({msg})')
+
+            # ---- follow: closest point, then lookahead point
+            window = path[idx:idx + 40]
+            idx += min(range(len(window)), key=lambda i: math.hypot(window[i][0] - x, window[i][1] - y))
+            look, acc = path[-1], 0.0
+            for i in range(idx, len(path) - 1):
+                acc += math.dist(path[i], path[i + 1])
+                if acc >= self.P('lookahead'):
+                    look = path[i + 1]
+                    break
+            dx, dy = look[0] - x, look[1] - y
+            dist = math.hypot(dx, dy)
+            speed = min(self.P('max_linear_speed'), 0.8 * d_goal)
+            if d_goal < self.P('xy_goal_tolerance'):
+                speed = 0.0
+            vmx, vmy = (dx / dist * speed, dy / dist * speed) if dist > 1e-6 else (0.0, 0.0)
+            vx = math.cos(yaw) * vmx + math.sin(yaw) * vmy        # map -> robot frame
+            vy = -math.sin(yaw) * vmx + math.cos(yaw) * vmy
+            # Face the direction of travel (lidar is on the front) until close,
+            # then turn to the requested goal heading.
+            heading = gyaw if d_goal < 1.0 or dist < 1e-6 else math.atan2(dy, dx)
+            err = wrap(heading - yaw)
+            wz = clamp(1.5 * err, self.P('max_angular_speed'))
+            if not self.P('holonomic'):
+                vy = 0.0
+                vx = math.hypot(vmx, vmy) if abs(err) < 0.6 else 0.0
+            if self.too_close(vx, vy):
+                vx = vy = 0.0
+                path = None            # force a replan with the latest scan
+                self.get_logger().warn('Too close to an obstacle, stopping', throttle_duration_sec=2.0)
+
+            cmd = TwistStamped()
+            cmd.header.stamp = self.get_clock().now().to_msg()
+            cmd.header.frame_id = self.P('base_frame')
+            cmd.twist.linear.x, cmd.twist.linear.y, cmd.twist.angular.z = vx, vy, wz
+            self.cmd_pub.publish(cmd)
+
+            fb.current_pose.header.frame_id = self.P('map_frame')
+            fb.current_pose.pose.position.x, fb.current_pose.pose.position.y = x, y
+            fb.distance_remaining = float(path_length([(x, y)] + path[idx:])) if path else float(d_goal)
+            fb.navigation_time = (self.get_clock().now() - started).to_msg()
+            handle.publish_feedback(fb)
+            time.sleep(period)
+        return result
+
+    # ------------------------------------------------------------- outputs
+    def publish_path(self, pts):
+        msg = Path()
+        msg.header.frame_id = self.P('map_frame')
+        msg.header.stamp = self.get_clock().now().to_msg()
+        for x, y in pts:
+            ps = PoseStamped()
+            ps.header = msg.header
+            ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+            ps.pose.orientation.w = 1.0
+            msg.poses.append(ps)
+        self.path_pub.publish(msg)
+
+    def publish_zones(self):
+        arr = MarkerArray()
+        stamp = self.get_clock().now().to_msg()
+        for i, z in enumerate(self.zones):
+            outline = Marker()
+            outline.header.frame_id = self.P('map_frame')
+            outline.header.stamp = stamp
+            outline.ns, outline.id = 'blackout_outline', i
+            outline.type, outline.action = Marker.LINE_STRIP, Marker.ADD
+            outline.scale.x = 0.08
+            outline.color.r, outline.color.a = 1.0, 1.0
+            outline.pose.orientation.w = 1.0
+            outline.points = [Point(x=float(px), y=float(py), z=0.05) for px, py in z.outline()]
+            label = Marker()
+            label.header = outline.header
+            label.ns, label.id = 'blackout_label', i
+            label.type, label.action = Marker.TEXT_VIEW_FACING, Marker.ADD
+            cx = sum(p.x for p in outline.points[:-1]) / max(1, len(outline.points) - 1)
+            cy = sum(p.y for p in outline.points[:-1]) / max(1, len(outline.points) - 1)
+            label.pose.position.x, label.pose.position.y, label.pose.position.z = cx, cy, 0.5
+            label.pose.orientation.w = 1.0
+            label.scale.z = 0.35
+            label.color.r = label.color.g = label.color.b = label.color.a = 1.0
+            label.text = f'BLACKOUT: {z.name}'
+            arr.markers += [outline, label]
+        self.zone_pub.publish(arr)
+
+    def publish_costmap(self, grid, cost):
+        msg = OccupancyGrid()
+        msg.header.frame_id = self.P('map_frame')
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.info.resolution = grid.res
+        msg.info.height, msg.info.width = grid.shape
+        msg.info.origin.position.x, msg.info.origin.position.y = grid.ox, grid.oy
+        msg.info.origin.orientation.w = 1.0
+        vals = np.where(np.isfinite(cost), np.clip((cost - 1.0) * 15.0, 0, 90), 100).astype(np.int8)
+        msg.data = vals.ravel().tolist()
+        self.cost_pub.publish(msg)
+
+    def publish_initial_pose(self):
+        if self.init_pub.get_subscription_count() == 0:
+            return
+        x, y, yaw = self.P('initial_pose')
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = self.P('map_frame')
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x, msg.pose.pose.position.y = float(x), float(y)
+        msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        msg.pose.covariance[0] = msg.pose.covariance[7] = 0.25
+        msg.pose.covariance[35] = 0.07
+        self.init_pub.publish(msg)
+        self.get_logger().info(f'Published initial pose ({x}, {y}, {yaw}) for AMCL')
+        self.init_timer.cancel()
+
+
+def main():
+    rclpy.init()
+    node = Pathfinder()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.stop()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

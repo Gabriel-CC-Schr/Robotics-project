@@ -1,0 +1,17 @@
+# Stations in the PROJECT world (Clearpath's warehouse), map-frame [x, y, yaw].
+# Map frame = Gazebo world frame here (the SLAM run started at the origin).
+# Checked with: jarvis plan clearpath <from x y> <to x y>
+#
+#   pickup_A    aisle between shelf_big_0 (x=-8.5) and shelf_big_2 (x=-1.5), facing shelf_big_0
+#   pickup_B    aisle between shelf_big_2 (x=-1.5) and shelf_big_1 (x=6.5), facing shelf_big_1
+#   delivery_A  open floor north of the shelves
+#   delivery_B  east side, near shelves 3 and 4
+/**:
+  ros__parameters:
+    station_names: [pickup_A, pickup_B, delivery_A, delivery_B]
+    station_poses: [-5.0, -13.0,  3.1416,
+                     2.5, -13.0,  0.0,
+                    -4.0,   7.0,  1.5708,
+                     9.0,   0.0,  0.0]
+    publish_initial_pose: false   # the pathfinder publishes it
+    initial_pose: [0.0, 0.0, 0.0]

@@ -1,0 +1,20 @@
+# Tuning for the pathfinder node (warehouse_pathfinding).
+# world, zones_file and initial_pose are set by the launch file.
+/**:
+  ros__parameters:
+    plan_resolution: 0.10      # m per planning cell (map is max-pooled to this)
+    robot_radius: 0.45         # m. Ridgeback is 0.96 x 0.79 m; raise if it scrapes racks
+    safety_margin: 0.60        # m of extra "stay away" cost beyond robot_radius
+    unknown_is_free: false     # grey/unexplored map cells are treated as walls
+    holonomic: true            # Ridgeback can drive sideways
+    max_linear_speed: 0.5      # m/s
+    max_angular_speed: 1.0     # rad/s
+    lookahead: 0.6             # m, path-following lookahead
+    xy_goal_tolerance: 0.15    # m
+    yaw_goal_tolerance: 0.15   # rad
+    stop_distance: 0.55        # m from robot centre: lidar emergency stop
+    self_filter: [0.45, 0.40]  # m, half length/width around the robot centre; lidar hits inside are its own body
+    lidar_plan_range: 4.0      # m; lidar hits farther than this are not used for planning
+    obstacle_check_ahead: 2.5  # m of path checked for new obstacles each cycle
+    replan_timeout: 20.0       # s without any valid path -> goal aborted
+    control_rate: 10.0         # Hz

@@ -86,42 +86,62 @@ Clone the repo (or copy the whole `warehouse_sim` folder) anywhere, then from th
 ./warehouse_sim/bin/install.sh        # once: installs Gazebo and the jarvis command
 source ~/.bashrc
 
-jarvis                     # baseline warehouse
-jarvis obstacle            # warehouse with the obstacle cart
+jarvis                     # warehouse with the obstacle cart (same as `jarvis obstacle`)
+jarvis ours                # our warehouse, no cart (same as `jarvis warehouse`)
 jarvis --ogre              # add --render-engine ogre (needed on the college lab computers)
 jarvis models              # in a second terminal: list models in the running sim
-jarvis ridgeback           # the robot from config/robot.yaml in the warehouse (see "Running the robot")
 jarvis build               # regenerate the SDF worlds and geometry manifest
 jarvis help
 ```
 
-`install.sh` is safe to re-run. On Ubuntu 24.04 it installs ROS 2 Jazzy and Gazebo Harmonic from apt (sudo required). On other Ubuntu versions, which have no Jazzy packages, it installs Gazebo Harmonic into a micromamba env named `gz-harmonic`. Add `--docker` to also install Docker and build the Ridgeback image used by `jarvis ridgeback`, or `--no-deps` to only install the `jarvis` command.
+`install.sh` is safe to re-run. On Ubuntu 24.04 it installs ROS 2 Jazzy and Gazebo Harmonic from apt (sudo required). On other Ubuntu versions, which have no Jazzy packages, it installs Gazebo Harmonic into a micromamba env named `gz-harmonic`. Add `--docker` to also install Docker and build the Ridgeback image used by `jarvis robot`, or `--no-deps` to only install the `jarvis` command. `install.sh` skips the image if it already exists; run `jarvis rebuild` after changing `docker/Dockerfile`.
+
+### Robot, navigation and deliveries
+
+```bash
+./warehouse_sim/bin/install.sh --docker
+source ~/.bashrc
+jarvis rebuild                          # only needed after docker/Dockerfile changes
+
+jarvis robot ours nav rviz:=true        # our warehouse
+jarvis robot obstacle nav rviz:=true    # our warehouse + red cart
+jarvis robot clearpath nav rviz:=true   # Clearpath's warehouse (map: maps/warehouse_map.yaml)
+
+# second terminal, once the robot is up:
+jarvis deliver          # our worlds: pickup_A -> delivery_B (or: jarvis deliver PICKUP DROPOFF)
+jarvis goal 4.0 0.0     # any world: drive to (x, y) on the map; optional third arg is yaw in radians
+jarvis shell            # bash inside the robot container, ROS and our packages sourced
+
+jarvis plan ours 0 -7.65 0 7.65     # offline A* (no ROS), saves plan.png in the current folder
+```
+
+`nav` builds `src/interfaces`, `src/mission` and `src/pathfinding` inside the container (cached in the `warehouse_robot_ws` Docker volume), then starts AMCL, the A* pathfinder and, in our worlds, the mission manager. See `src/pathfinding/README.md` for how the planner works.
 
 `jarvis` picks the first Gazebo it finds: `/opt/ros/jazzy`, then the `gz-harmonic` micromamba env, then Docker. Force one with `JARVIS_BACKEND=ros|mamba|docker`, and check the choice with `jarvis backend`. Only one world can run at a time; `jarvis` refuses to start a second one.
 
 ### Running the robot
 
-`jarvis ridgeback` runs the Clearpath robot described in `config/robot.yaml` (a Ridgeback `r100` with a Hokuyo 2D lidar). It runs in Docker because the Clearpath simulator packages are only available for ROS 2 Jazzy on Ubuntu 24.04. Install Docker and build the image once with `./warehouse_sim/bin/install.sh --docker`.
+`jarvis robot` (or `jarvis ridgeback`) runs the Clearpath robot described in `config/robot.yaml` (a Ridgeback `r100` with a Hokuyo 2D lidar). It runs in Docker because the Clearpath simulator packages are only available for ROS 2 Jazzy on Ubuntu 24.04. Install Docker and build the image once with `./warehouse_sim/bin/install.sh --docker`.
 
 ```bash
-jarvis ridgeback                     # robot in the baseline warehouse
-jarvis ridgeback obstacle            # robot in the obstacle world
-jarvis ridgeback x:=-4.0 y:=0.0 yaw:=0.0 rviz:=true   # custom spawn pose, open RViz
+jarvis robot                         # robot in the obstacle world, no navigation
+jarvis robot ours                    # robot in our warehouse without the cart
+jarvis robot x:=-4.0 y:=0.0 yaw:=0.0 rviz:=true   # custom spawn pose, open RViz
 ```
 
 The robot spawns in pickup zone A at (0, -7.65), facing the delivery zone, because the centre of the map is blocked by the cart in the obstacle world. Its ROS topics live under `/r100_0000/`, for example `sensors/lidar2d_0/scan`, `sensors/imu_0/data` and `platform/odom`. To drive it from a second terminal:
 
 ```bash
-docker exec -it ridgeback-sim bash -c "source /opt/ros/jazzy/setup.bash && \
-  ros2 topic pub -r 10 /r100_0000/cmd_vel geometry_msgs/msg/TwistStamped '{twist: {linear: {x: 0.5}}}'"
+jarvis shell
+ros2 topic pub -r 10 /r100_0000/cmd_vel geometry_msgs/msg/TwistStamped '{twist: {linear: {x: 0.5}}}'
 ```
 
-To change the robot (sensors, platform), edit `config/robot.yaml`; it is read on every launch. The launch file is `launch/ridgeback_warehouse.launch.py`.
+To change the robot (sensors, platform), edit `config/robot.yaml`; it is read on every launch. The launch file is `launch/robot.launch.py`.
 
 Without jarvis, the equivalent manual command is:
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-gz sim -r --render-engine ogre warehouse_sim/worlds/warehouse.sdf
+gz sim -r --render-engine ogre warehouse_sim/src/gazebo/worlds/warehouse_obstacle_demo.sdf
 gz model --list            # in a second terminal
 ```
