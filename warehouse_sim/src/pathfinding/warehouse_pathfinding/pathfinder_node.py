@@ -28,10 +28,12 @@ import rclpy
 
 from geometry_msgs.msg import (Point, PoseStamped, PoseWithCovarianceStamped,
                                TwistStamped)
+from lifecycle_msgs.msg import State, Transition
+from lifecycle_msgs.srv import ChangeState, GetState
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid, Path
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -90,6 +92,10 @@ class Pathfinder(Node):
         p('control_rate', 10.0)
         p('publish_initial_pose', False)
         p('initial_pose', [0.0, 0.0, 0.0])
+        # Lifecycle nodes the watchdog activates if localization bringup stalls
+        # (a lost change_state reply leaves nav2's lifecycle_manager waiting forever).
+        p('localization_nodes', ['map_server', 'amcl'])
+        p('localization_watchdog', 20.0)        # s after start; 0 disables
         self.P = lambda name: self.get_parameter(name).value
 
         self.zones = load_zones(self.P('zones_file'), self.P('world'))
@@ -129,6 +135,11 @@ class Pathfinder(Node):
             self.init_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
             self.init_timer = self.create_timer(2.0, self.publish_initial_pose, callback_group=cb)
         self.create_timer(2.0, self.publish_zones, callback_group=cb)
+        if self.P('localization_watchdog') > 0:
+            self.watchdog_start = time.time()
+            self.watchdog_cb = ReentrantCallbackGroup()
+            self.watchdog_timer = self.create_timer(5.0, self.localization_watchdog,
+                                                    callback_group=MutuallyExclusiveCallbackGroup())
         self.get_logger().info('Waiting for the map...')
 
     # ------------------------------------------------------------- inputs
@@ -184,6 +195,41 @@ class Pathfinder(Node):
             return
         self.get_logger().info('Goal from RViz')
         self.self_client.send_goal_async(NavigateToPose.Goal(pose=msg))
+
+    # ------------------------------------------------------------- watchdog
+    def _call(self, srv_type, name, request, timeout=5.0):
+        client = self.create_client(srv_type, name, callback_group=self.watchdog_cb)
+        try:
+            if not client.wait_for_service(timeout_sec=timeout):
+                return None
+            future = client.call_async(request)
+            end = time.time() + timeout
+            while not future.done() and time.time() < end:
+                time.sleep(0.05)
+            return future.result() if future.done() else None
+        finally:
+            self.destroy_client(client)
+
+    def localization_watchdog(self):
+        if time.time() - self.watchdog_start < self.P('localization_watchdog'):
+            return
+        if self.grid is not None and self.robot_pose() is not None:
+            self.get_logger().info('Localization is up')
+            self.watchdog_timer.cancel()
+            return
+        steps = {State.PRIMARY_STATE_UNCONFIGURED: Transition.TRANSITION_CONFIGURE,
+                 State.PRIMARY_STATE_INACTIVE: Transition.TRANSITION_ACTIVATE}
+        for node in self.P('localization_nodes'):
+            for _ in range(2):      # unconfigured -> inactive -> active
+                state = self._call(GetState, f'{node}/get_state', GetState.Request())
+                if state is None or state.current_state.id not in steps:
+                    break
+                self.get_logger().warn(
+                    f'Localization bringup stalled: {node} is {state.current_state.label}, '
+                    'moving it on')
+                req = ChangeState.Request()
+                req.transition.id = steps[state.current_state.id]
+                self._call(ChangeState, f'{node}/change_state', req, timeout=15.0)
 
     # ------------------------------------------------------------- helpers
     def robot_pose(self):
