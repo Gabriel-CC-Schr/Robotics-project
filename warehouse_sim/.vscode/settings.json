@@ -1,3 +1,6 @@
 {
-    "cmake.sourceDirectory": "scripts/warehouse_gazebo"
+    "cmake.sourceDirectory": "scripts/warehouse_gazebo",
+    "python.analysis.extraPaths": [
+        "~/.ros_jazzy_py/site-packages"
+    ]
 }

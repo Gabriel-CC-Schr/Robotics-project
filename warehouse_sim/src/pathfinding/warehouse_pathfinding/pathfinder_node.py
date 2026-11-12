@@ -25,6 +25,7 @@ import time
 
 import numpy as np
 import rclpy
+
 from geometry_msgs.msg import (Point, PoseStamped, PoseWithCovarianceStamped,
                                TwistStamped)
 from nav2_msgs.action import NavigateToPose
@@ -34,8 +35,8 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
-                       qos_profile_sensor_data)
+from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
+
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformException, TransformListener
