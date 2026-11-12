@@ -117,7 +117,7 @@ fi
 
 step "Installing the jarvis command into $BIN_DIR"
 mkdir -p "$BIN_DIR"
-chmod +x "$SIM_DIR/bin/jarvis" "$SIM_DIR/docker/run_ridgeback.sh"
+chmod +x "$SIM_DIR/bin/jarvis" "$SIM_DIR/docker/run_robot.sh"
 ln -sfn "$SIM_DIR/bin/jarvis" "$BIN_DIR/jarvis"
 echo "$BIN_DIR/jarvis -> $SIM_DIR/bin/jarvis"
 

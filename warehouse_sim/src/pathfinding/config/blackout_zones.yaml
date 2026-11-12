@@ -1,0 +1,57 @@
+# Blackout zones: areas the robot must NEVER drive into.
+# Coordinates are MAP-frame metres. To read coordinates, use RViz:
+# toolbar "Publish Point", click the floor, and run
+#   ros2 topic echo /clicked_point
+#
+# One list per world:
+#   ours       -> our warehouse (warehouse.sdf and warehouse_obstacle_demo.sdf)
+#   clearpath  -> Clearpath's warehouse world (map from our SLAM run)
+#
+# Zone types:
+#   rect:    center: [x, y]   size: [size_x, size_y]
+#   polygon: points: [[x1, y1], [x2, y2], [x3, y3], ...]
+#   circle:  center: [x, y]   radius: r
+# Add "enabled: false" to switch a zone off without deleting it.
+# The planner also keeps the robot's body out (it grows each zone by the
+# robot radius), so the zone edge is where the robot's EDGE stops.
+
+ours:
+  # Closes the centre aisle between the north racks, so trips from pickup A
+  # to delivery B have to detour through a side aisle.
+  - name: maintenance_area
+    type: rect
+    center: [0.0, 3.0]
+    size: [3.0, 2.0]
+
+  - name: battery_charging
+    type: circle
+    center: [7.6, -4.6]
+    radius: 0.7
+
+  # Example polygon, switched off.
+  - name: spill_example
+    type: polygon
+    points: [[-4.6, 4.5], [-3.4, 4.5], [-3.4, 5.4], [-4.6, 5.4]]
+    enabled: false
+
+clearpath:
+  # PROJECT WORLD (Clearpath's warehouse). Map frame = Gazebo world frame.
+  # Long aisle east of shelf_big_1, closed for maintenance: trips to the east
+  # side have to use the north cross aisle.
+  - name: east_aisle_maintenance
+    type: rect
+    center: [10.0, -13.0]
+    size: [4.0, 12.0]
+
+  # Wet floor on the route from the start area to the west aisles.
+  - name: wet_floor
+    type: circle
+    center: [-4.0, -3.0]
+    radius: 1.0
+
+  # Example only, switched off.
+  - name: example_zone
+    type: rect
+    center: [3.0, 3.0]
+    size: [2.0, 2.0]
+    enabled: false

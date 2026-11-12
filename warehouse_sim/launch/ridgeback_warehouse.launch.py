@@ -12,7 +12,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 
-WORLDS_DIR = str(Path(__file__).resolve().parents[1] / 'worlds')
+WORLDS_DIR = str(Path(__file__).resolve().parents[1] / 'src' / 'other_worlds' / 'worlds')
 # <world name="..."> inside both warehouse SDF files.
 SDF_WORLD_NAME = 'warehouse'
 
@@ -22,9 +22,9 @@ def generate_launch_description():
     setup_path = LaunchConfiguration('setup_path')
 
     args = [
-        DeclareLaunchArgument('world', default_value='warehouse',
+        DeclareLaunchArgument('world', default_value='warehouse_obstacle_demo',
                               choices=['warehouse', 'warehouse_obstacle_demo'],
-                              description='SDF file in warehouse_sim/worlds (without .sdf)'),
+                              description='SDF file in warehouse_sim/src/other_worlds/worlds (without .sdf)'),
         DeclareLaunchArgument('setup_path', default_value='/root/clearpath/',
                               description='Directory containing robot.yaml'),
         DeclareLaunchArgument('rviz', default_value='false', choices=['true', 'false']),
@@ -48,7 +48,8 @@ def generate_launch_description():
     robot_spawn = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(clearpath_launch / 'robot_spawn.launch.py')),
         launch_arguments=[
-            ('world', SDF_WORLD_NAME),
+            # <world name> equals the file name for both worlds now.
+            ('world', LaunchConfiguration('world')),
             ('setup_path', setup_path),
             ('use_sim_time', 'true'),
             ('rviz', LaunchConfiguration('rviz')),

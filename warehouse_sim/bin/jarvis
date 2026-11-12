@@ -4,8 +4,11 @@
 set -eo pipefail
 
 SIM_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-WORLDS="$SIM_DIR/worlds"
+# Project world: Clearpath's warehouse. Our own worlds are kept in src/other_worlds.
+PROJECT_WORLD="worlds/clearpath_warehouse.sdf"
+OTHER_WORLDS="src/other_worlds/worlds"
 IMAGE=warehouse-ridgeback
+CONTAINER=ridgeback-sim
 MAMBA_ENV="${JARVIS_MAMBA_ENV:-gz-harmonic}"
 export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$HOME/micromamba}"
 
@@ -13,14 +16,34 @@ usage() {
     cat <<EOF
 Usage: jarvis [--ogre] [command]
 
-Commands:
-  (none)               Open the baseline warehouse world in Gazebo
-  obstacle             Open the warehouse with the obstacle cart
-  ridgeback [obstacle] [args]
-                       Spawn the Clearpath robot (config/robot.yaml) via Docker.
-                       args: x:= y:= yaw:= rviz:=true (default: pickup zone A)
+Gazebo only (no robot):
+  (none) | clearpath   Open the PROJECT world (Clearpath's warehouse, worlds/clearpath_warehouse.sdf)
+  obstacle             Open our old warehouse with the red cart (src/other_worlds)
+  ours | warehouse     Open our old warehouse without the cart (src/other_worlds)
   models               List models in the running simulation (second terminal)
-  build                Regenerate the SDF worlds and geometry manifest
+  build                Regenerate our SDF worlds and geometry manifest
+
+Robot (Docker):
+  robot [clearpath|clearpath_original|ours|obstacle] [nav] [args]
+                       Spawn the Clearpath robot (config/robot.yaml). Default world: clearpath.
+                       clearpath_original = the unedited world from the clearpath_gz package.
+                       nav: also start AMCL localization + the A* pathfinder.
+                       args: rviz:=true x:= y:= yaw:= mission:=false nav_delay:=
+  ridgeback ...        Same as robot
+  shell                Open a shell in the running robot container
+  deliver [PICKUP DROPOFF]
+                       Send a Deliver goal (default: pickup_A delivery_B; nav only).
+                       Stations: src/mission/config/stations_clearpath.yaml (project world)
+  goal X Y [YAW]       Drive to (X, Y) on the map, YAW in radians (any world, nav only)
+  where                Print the robot pose on the map (map -> base_link, nav only)
+  rebuild              Rebuild the Docker image (after the Dockerfile changes)
+
+Offline (no ROS):
+  plan WORLD SX SY GX GY [--no-zones]
+                       Plan an A* path and save plan.png in the current folder.
+                       WORLD: clearpath, ours or obstacle
+
+Other:
   backend              Print which Gazebo backend would be used
   help                 Show this help
 
@@ -64,8 +87,12 @@ detect_backend() {
     fi
 }
 
-ensure_image() {
+require_docker() {
     command -v docker >/dev/null 2>&1 || die "docker is not installed. Run: $SIM_DIR/bin/install.sh --docker"
+}
+
+ensure_image() {
+    require_docker
     if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
         docker build -t "$IMAGE" "$SIM_DIR/docker"
     fi
@@ -108,17 +135,37 @@ refuse_if_running() {
     fi
 }
 
+# $1: world file relative to warehouse_sim/
 launch_world() {
     local world="$1" world_path
     refuse_if_running
-    world_path="$WORLDS/$world"
+    world_path="$SIM_DIR/$world"
     [ -f "$world_path" ] || die "world not found: $world_path"
-    [ "$BACKEND" = docker ] && world_path="/warehouse_sim/worlds/$world"
+    [ "$BACKEND" = docker ] && world_path="/warehouse_sim/$world"
     local args=(sim -r)
     [ "$RENDER" = ogre ] && args+=(--render-engine ogre)
     echo "jarvis: opening $world with the $BACKEND backend"
     run_gz "${args[@]}" "$world_path"
 }
+
+robot_namespace() {
+    awk '/namespace:/ {print $2; exit}' "$SIM_DIR/config/robot.yaml"
+}
+
+# Run a command inside the running robot container with ROS and our workspace sourced.
+in_container() {
+    require_docker
+    docker container inspect "$CONTAINER" >/dev/null 2>&1 \
+        || die "the robot is not running. Start it first, e.g.: jarvis robot nav"
+    local tty=(-i)
+    [ -t 0 ] && tty=(-it)
+    docker exec "${tty[@]}" "$CONTAINER" bash -c \
+        'source /opt/ros/jazzy/setup.bash
+         [ -f /root/ws/install/setup.bash ] && source /root/ws/install/setup.bash
+         exec "$@"' bash "$@"
+}
+
+is_number() { [[ "$1" =~ ^-?[0-9]+([.][0-9]+)?$ ]]; }
 
 RENDER="${JARVIS_RENDER:-}"
 ARGS=()
@@ -135,28 +182,71 @@ case "${1:-}" in
     help)
         usage
         ;;
-    ""|warehouse)
+    ""|clearpath)
         BACKEND="$(detect_backend)"
-        launch_world warehouse.sdf
+        launch_world "$PROJECT_WORLD"
         ;;
     obstacle)
         BACKEND="$(detect_backend)"
-        launch_world warehouse_obstacle_demo.sdf
+        launch_world "$OTHER_WORLDS/warehouse_obstacle_demo.sdf"
         ;;
-    ridgeback)
+    ours|warehouse)
+        BACKEND="$(detect_backend)"
+        launch_world "$OTHER_WORLDS/warehouse.sdf"
+        ;;
+    robot|ridgeback)
         refuse_if_running
+        require_docker
         shift
-        world=warehouse
-        if [ "${1:-}" = obstacle ]; then world=warehouse_obstacle_demo; shift; fi
-        command -v docker >/dev/null 2>&1 || die "docker is not installed. Run: $SIM_DIR/bin/install.sh --docker"
-        exec "$SIM_DIR/docker/run_ridgeback.sh" "$world" "$@"
+        [ "${1:-}" = warehouse ] && { shift; set -- ours "$@"; }
+        exec "$SIM_DIR/docker/run_robot.sh" "$@"
+        ;;
+    shell)
+        in_container bash
+        ;;
+    deliver)
+        pickup="${2:-pickup_A}"
+        dropoff="${3:-delivery_B}"
+        ns="$(robot_namespace)"
+        in_container ros2 action send_goal --feedback "/$ns/deliver" \
+            warehouse_interfaces/action/Deliver "{pickup: $pickup, dropoff: $dropoff}"
+        ;;
+    goal)
+        x="${2:-}" y="${3:-}" yaw="${4:-0.0}"
+        is_number "$x" && is_number "$y" && is_number "$yaw" || die "usage: jarvis goal X Y [YAW]"
+        read -r qz qw < <(awk -v t="$yaw" 'BEGIN { printf "%.6f %.6f\n", sin(t / 2), cos(t / 2) }')
+        ns="$(robot_namespace)"
+        in_container ros2 action send_goal --feedback "/$ns/navigate_to_pose" \
+            nav2_msgs/action/NavigateToPose \
+            "{pose: {header: {frame_id: map}, pose: {position: {x: $x, y: $y}, orientation: {z: $qz, w: $qw}}}}"
+        ;;
+    where)
+        ns="$(robot_namespace)"
+        in_container ros2 run tf2_ros tf2_echo map base_link \
+            --ros-args -r "/tf:=/$ns/tf" -r "/tf_static:=/$ns/tf_static" -p use_sim_time:=true
+        ;;
+    rebuild)
+        require_docker
+        docker build -t "$IMAGE" "$SIM_DIR/docker"
+        ;;
+    plan)
+        [ $# -ge 6 ] || die "usage: jarvis plan WORLD SX SY GX GY [--no-zones]"
+        case "$2" in
+            ours|obstacle) zones=ours; map="$SIM_DIR/src/navigation/maps/warehouse.yaml" ;;
+            clearpath|clearpath_original) zones=clearpath; map="$SIM_DIR/maps/warehouse_map_clean.yaml" ;;
+            *) die "unknown world '$2' (use clearpath, ours or obstacle)" ;;
+        esac
+        out="$PWD/plan.png"
+        cd "$SIM_DIR/src/pathfinding"
+        python3 -m warehouse_pathfinding.plan_offline --world "$zones" --map "$map" \
+            --start "$3" "$4" --goal "$5" "$6" --out "$out" "${@:7}"
         ;;
     models)
         BACKEND="$(detect_backend)"
         run_gz model --list
         ;;
     build)
-        exec python3 "$SIM_DIR/scripts/gazebo/scripts/build_warehouse.py"
+        exec python3 "$SIM_DIR/src/gazebo/scripts/build_warehouse.py"
         ;;
     backend)
         detect_backend
