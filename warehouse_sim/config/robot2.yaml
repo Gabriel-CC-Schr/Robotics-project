@@ -1,0 +1,17 @@
+serial_number: r100-0001
+version: 0
+system:
+  hosts:
+    - hostname: cpr-r100-0001
+      ip: 192.168.131.2
+  ros2:
+    namespace: r100_0001
+platform:
+  controller: ps4
+  mcu:
+    protocol: proton
+sensors:
+  lidar2d:
+    - model: hokuyo_ust
+      parent: chassis_link
+      xyz: [0.3922, 0.0, 0.1856]
