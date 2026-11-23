@@ -9,7 +9,7 @@ Inputs
   map                       nav_msgs/OccupancyGrid  (map_server, from localization)
   sensors/lidar2d_0/scan    sensor_msgs/LaserScan   (live obstacles + safety stop)
   tf  map -> base_link      (AMCL)
-  /goal_pose                geometry_msgs/PoseStamped (RViz "2D Goal Pose" button)
+  goal_pose                 geometry_msgs/PoseStamped (RViz "2D Goal Pose" button)
 Outputs
   cmd_vel                   geometry_msgs/TwistStamped
   plan                      nav_msgs/Path
@@ -86,7 +86,11 @@ class Pathfinder(Node):
         p('lidar_plan_range', 4.0)
         p('obstacle_check_ahead', 2.5)          # m of path checked against the lidar
         p('replan_timeout', 20.0)               # s without a valid path -> abort
+        p('progress_timeout', 30.0)             # s without measurable motion -> abort
+        p('progress_distance', 0.10)            # m needed to reset progress deadline
+        p('progress_yaw', 0.15)                 # rad; allow turning in place
         p('control_rate', 10.0)
+        p('sensor_timeout', 1.0)                # seconds; stop on stale scan or TF
         p('publish_initial_pose', False)
         p('initial_pose', [0.0, 0.0, 0.0])
         self.P = lambda name: self.get_parameter(name).value
@@ -101,6 +105,8 @@ class Pathfinder(Node):
         self.static_cost = None
         self.scan_xy = np.zeros((0, 2))   # latest lidar hits, map frame
         self.scan_robot = np.zeros((0, 2))  # latest lidar hits, base frame
+        self.scan_received = None
+        self.scan_stamp = None
         self.active = False
 
         cb = ReentrantCallbackGroup()
@@ -112,7 +118,7 @@ class Pathfinder(Node):
         self.create_subscription(OccupancyGrid, 'map', self.on_map, latched, callback_group=cb)
         self.create_subscription(LaserScan, 'sensors/lidar2d_0/scan', self.on_scan,
                                  qos_profile_sensor_data, callback_group=cb)
-        self.create_subscription(PoseStamped, '/goal_pose', self.on_rviz_goal, 10, callback_group=cb)
+        self.create_subscription(PoseStamped, 'goal_pose', self.on_rviz_goal, 10, callback_group=cb)
         self.cmd_pub = self.create_publisher(TwistStamped, 'cmd_vel', 10)
         self.path_pub = self.create_publisher(Path, 'plan', latched)
         self.zone_pub = self.create_publisher(MarkerArray, 'blackout_zones', latched)
@@ -153,21 +159,35 @@ class Pathfinder(Node):
                                unknown_is_free=self.P('unknown_is_free'))
 
     def on_scan(self, msg):
+        if not msg.ranges:
+            return
         r = np.asarray(msg.ranges, dtype=np.float32)
+        # +inf is a valid no-return beam. NaN/negative-only scans carry no
+        # evidence that the surroundings are clear and must not refresh health.
+        usable = np.isposinf(r) | (np.isfinite(r) & (r >= msg.range_min) & (r <= msg.range_max))
+        if not usable.any():
+            return
         a = msg.angle_min + np.arange(len(r)) * msg.angle_increment
         ok = np.isfinite(r) & (r > msg.range_min) & (r < min(msg.range_max, 8.0))
         r, a = r[ok], a[ok]
         pts = np.stack([r * np.cos(a), r * np.sin(a)], axis=1)
         try:
-            t_base = self.tf_buffer.lookup_transform(self.P('base_frame'), msg.header.frame_id, Time())
-            t_map = self.tf_buffer.lookup_transform(self.P('map_frame'), msg.header.frame_id, Time())
+            stamp = Time.from_msg(msg.header.stamp)
+            # TF can arrive just after the scan on a separate subscription.
+            t_base = self.tf_buffer.lookup_transform(self.P('base_frame'), msg.header.frame_id, stamp,
+                                                     timeout=Duration(seconds=0.1))
+            t_map = self.tf_buffer.lookup_transform(self.P('map_frame'), msg.header.frame_id, stamp,
+                                                    timeout=Duration(seconds=0.1))
         except TransformException:
             return
         robot = self._apply(t_base, pts)
         hx, hy = self.P('self_filter')
         outside = (np.abs(robot[:, 0]) > hx) | (np.abs(robot[:, 1]) > hy)
-        self.scan_robot = robot[outside]
-        self.scan_xy = self._apply(t_map, pts[outside])
+        with self.lock:
+            self.scan_robot = robot[outside]
+            self.scan_xy = self._apply(t_map, pts[outside])
+            self.scan_stamp = stamp
+            self.scan_received = time.monotonic()
 
     @staticmethod
     def _apply(tf, pts):
@@ -185,11 +205,23 @@ class Pathfinder(Node):
         self.self_client.send_goal_async(NavigateToPose.Goal(pose=msg))
 
     # ------------------------------------------------------------- helpers
+    def scan_is_fresh(self):
+        with self.lock:
+            received, stamp = self.scan_received, self.scan_stamp
+        if received is None or stamp is None:
+            return False
+        age = (self.get_clock().now() - stamp).nanoseconds / 1e9
+        return (0.0 <= time.monotonic() - received <= self.P('sensor_timeout')
+                and -0.1 <= age <= self.P('sensor_timeout'))
+
     def robot_pose(self):
         try:
             t = self.tf_buffer.lookup_transform(self.P('map_frame'), self.P('base_frame'), Time(),
                                                 timeout=Duration(seconds=0.2))
         except TransformException:
+            return None
+        age = (self.get_clock().now() - Time.from_msg(t.header.stamp)).nanoseconds / 1e9
+        if not -0.1 <= age <= self.P('sensor_timeout'):
             return None
         tr = t.transform.translation
         return tr.x, tr.y, yaw_of(t.transform.rotation)
@@ -220,41 +252,37 @@ class Pathfinder(Node):
 
     # ------------------------------------------------------------- action
     def on_goal(self, goal):
+        if goal.pose.header.frame_id != self.P('map_frame'):
+            self.get_logger().error('Goal must be expressed in the map frame')
+            return GoalResponse.REJECT
         pose = goal.pose.pose.position
         zone = self.in_blackout(pose.x, pose.y)
         if zone:
             self.get_logger().error(f'Rejecting goal ({pose.x:.2f}, {pose.y:.2f}): inside blackout zone "{zone}"')
             return GoalResponse.REJECT
-        if self.active:
-            self.get_logger().warn('Rejecting goal: already navigating (cancel the current one first)')
-            return GoalResponse.REJECT
+        with self.lock:
+            if self.active:
+                self.get_logger().warn('Rejecting goal: already navigating (cancel the current one first)')
+                return GoalResponse.REJECT
+            # Reserve before returning ACCEPT: execution starts asynchronously.
+            self.active = True
         return GoalResponse.ACCEPT
 
     def make_plan(self, start, goal_xy, use_lidar=True):
-        """Returns (points, message, map_only). map_only=True means the live
-        lidar obstacles blocked every route, so the plan ignores them."""
+        """Return (points, message), including live obstacles unless disabled."""
         with self.lock:
             grid, static_cost = self.grid, self.static_cost
         if grid is None:
-            return None, 'no map yet', False
+            return None, 'no map yet'
         sx, sy = start[0], start[1]
         static_pts, static_msg = plan(grid, static_cost, (sx, sy), goal_xy)
-        pts, msg, map_only = static_pts, static_msg, False
+        pts, msg = static_pts, static_msg
         if use_lidar:
             live_cost = self.make_cost(grid, extra=self.lidar_mask(grid, (sx, sy)))
             self.publish_costmap(grid, live_cost)   # RViz: what the planner sees right now
             pts, msg = plan(grid, live_cost, (sx, sy), goal_xy)
             if pts is None and static_pts is not None:
-                # The map has a route but live lidar hits close it. Usually the
-                # robot is mislocalized (hits land in the wrong place) or the
-                # lidar sees the robot itself. Drive the map route; the lidar
-                # safety stop still protects against real obstacles.
-                self.get_logger().warn(
-                    f'Live lidar obstacles block every route from ({sx:.2f}, {sy:.2f}) ({msg}). '
-                    'Following the map-only route; safety stop stays on. '
-                    'If this keeps happening, check the robot pose in RViz (AMCL) and '
-                    'the pathfinding/costmap topic.', throttle_duration_sec=5.0)
-                pts, msg, map_only = static_pts, 'ok (map only)', True
+                msg = f'live obstacles block the route: {msg}'
         if pts is None and static_pts is None:
             msg = (f'{static_msg}, even on the map alone. The robot thinks it is at '
                    f'({sx:.2f}, {sy:.2f}): if that is wrong, AMCL is mislocalized (fix with '
@@ -264,7 +292,7 @@ class Pathfinder(Node):
         if pts:
             pts = densify(pts, 0.1)
             self.publish_path(pts)
-        return pts, msg, map_only
+        return pts, msg
 
     def path_blocked(self, path, idx):
         """True if a live lidar hit sits within robot_radius of the path ahead."""
@@ -301,7 +329,8 @@ class Pathfinder(Node):
             return self._execute(handle)
         finally:
             self.stop()
-            self.active = False
+            with self.lock:
+                self.active = False
 
     def _execute(self, handle):
         goal = handle.request.pose.pose
@@ -320,19 +349,25 @@ class Pathfinder(Node):
             return result
 
         path, idx, last_ok = None, 0, time.time()
-        ignore_blocks_until = 0.0     # after a map-only plan, don't replan on every scan
+        unavailable_since = None
+        progress_pose, progress_at = None, None
         while rclpy.ok():
             if handle.is_cancel_requested:
                 handle.canceled()
                 self.get_logger().info('Goal canceled')
                 return result
             pose = self.robot_pose()
-            if pose is None:
+            if pose is None or not self.scan_is_fresh():
                 self.stop()
-                if time.time() - last_ok > self.P('replan_timeout'):
-                    return fail('No map->base_link transform (is AMCL running and localized?)')
+                path = None
+                progress_pose = None
+                if unavailable_since is None:
+                    unavailable_since = time.monotonic()
+                if time.monotonic() - unavailable_since > self.P('replan_timeout'):
+                    return fail('Fresh scan and map->base_link transform unavailable')
                 time.sleep(period)
                 continue
+            unavailable_since = None
             x, y, yaw = pose
 
             # ---- goal reached?
@@ -343,17 +378,24 @@ class Pathfinder(Node):
                 handle.succeed()
                 return result
 
+            # A valid plan does not establish that controllers are moving the
+            # robot. Keep this deadline independent of successful replanning.
+            now = time.monotonic()
+            if (progress_pose is None
+                    or math.hypot(x - progress_pose[0], y - progress_pose[1]) >= self.P('progress_distance')
+                    or abs(wrap(yaw - progress_pose[2])) >= self.P('progress_yaw')):
+                progress_pose, progress_at = pose, now
+            elif now - progress_at > self.P('progress_timeout'):
+                return fail('No navigation progress: check controllers, odometry and obstacles')
+
             # ---- (re)plan when needed
-            blocked = path is not None and time.time() > ignore_blocks_until \
-                and self.path_blocked(path, idx)
+            blocked = path is not None and self.path_blocked(path, idx)
             if path is None or blocked:
                 if path is not None:
                     self.get_logger().info('Obstacle on the path, replanning')
                     self.stop()
-                path, msg, map_only = self.make_plan(pose, (gx, gy))
+                path, msg = self.make_plan(pose, (gx, gy))
                 idx = 0
-                if map_only:
-                    ignore_blocks_until = time.time() + 3.0
                 if path is None:
                     self.stop()
                     if time.time() - last_ok > self.P('replan_timeout'):
@@ -390,7 +432,7 @@ class Pathfinder(Node):
                 vy = 0.0
                 vx = math.hypot(vmx, vmy) if abs(err) < 0.6 else 0.0
             if self.too_close(vx, vy):
-                vx = vy = 0.0
+                vx = vy = wz = 0.0
                 path = None            # force a replan with the latest scan
                 self.get_logger().warn('Too close to an obstacle, stopping', throttle_duration_sec=2.0)
 

@@ -9,6 +9,7 @@ Interfaces
   publisher      initialpose        geometry_msgs/PoseWithCovarianceStamped (once)
 """
 import math
+import threading
 
 import rclpy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
@@ -39,6 +40,10 @@ class MissionManager(Node):
         if len(poses) != 3 * len(names):
             raise ValueError('station_poses must hold 3 values (x, y, yaw) per station')
         self.stations = {n: poses[3 * i:3 * i + 3] for i, n in enumerate(names)}
+        self._goal_lock = threading.Lock()
+        self.busy = False
+        self._nav_handle = None
+        self._cancel_requested = False
 
         cb = ReentrantCallbackGroup()
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -46,9 +51,8 @@ class MissionManager(Node):
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=cb)
         self.server = ActionServer(self, Deliver, 'deliver', self._execute,
                                    goal_callback=self._on_goal,
-                                   cancel_callback=lambda _: CancelResponse.ACCEPT,
+                                   cancel_callback=self._on_cancel,
                                    callback_group=cb)
-        self.busy = False
 
         if self.get_parameter('publish_initial_pose').value:
             self.init_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
@@ -86,14 +90,24 @@ class MissionManager(Node):
 
     # ---------------------------------------------------------------- action
     def _on_goal(self, goal):
-        if self.busy:
-            self.get_logger().warn('Rejecting goal: mission already running')
-            return GoalResponse.REJECT
         for name in (goal.pickup, goal.dropoff):
             if name not in self.stations:
                 self.get_logger().error(f'Unknown station "{name}"')
                 return GoalResponse.REJECT
+        with self._goal_lock:
+            if self.busy:
+                self.get_logger().warn('Rejecting goal: mission already running')
+                return GoalResponse.REJECT
+            self.busy = True
+            self._cancel_requested = False
         return GoalResponse.ACCEPT
+
+    def _on_cancel(self, handle):
+        with self._goal_lock:
+            self._cancel_requested = True
+            if self._nav_handle is not None:
+                self._nav_handle.cancel_goal_async()
+        return CancelResponse.ACCEPT
 
     async def _go_to(self, station, phase, handle):
         fb = Deliver.Feedback(phase=phase)
@@ -107,7 +121,16 @@ class MissionManager(Node):
         nav_handle = await self.nav.send_goal_async(nav_goal, feedback_callback=relay)
         if not nav_handle.accepted:
             return False, f'Nav2 rejected goal to {station}'
-        result = await nav_handle.get_result_async()
+        with self._goal_lock:
+            self._nav_handle = nav_handle
+            # Cancellation may arrive while the goal request is in flight.
+            if self._cancel_requested or handle.is_cancel_requested:
+                nav_handle.cancel_goal_async()
+        try:
+            result = await nav_handle.get_result_async()
+        finally:
+            with self._goal_lock:
+                self._nav_handle = None
         # action_msgs/GoalStatus: 4 = SUCCEEDED
         if result.status != 4:
             return False, f'Navigation to {station} ended with status {result.status}'
@@ -121,11 +144,15 @@ class MissionManager(Node):
                 handle.abort()
                 return Deliver.Result(success=False, message='Nav2 not available')
             for station, phase in ((goal.pickup, 'to_pickup'), (goal.dropoff, 'to_dropoff')):
-                if handle.is_cancel_requested:
+                if self._cancel_requested or handle.is_cancel_requested:
                     handle.canceled()
                     self._status('canceled')
                     return Deliver.Result(success=False, message='canceled')
                 ok, msg = await self._go_to(station, phase, handle)
+                if self._cancel_requested or handle.is_cancel_requested:
+                    handle.canceled()
+                    self._status('canceled')
+                    return Deliver.Result(success=False, message='canceled')
                 if not ok:
                     self._status(f'failed: {msg}')
                     handle.abort()
@@ -137,8 +164,9 @@ class MissionManager(Node):
             handle.succeed()
             return Deliver.Result(success=True, message=f'{goal.pickup} -> {goal.dropoff} done')
         finally:
-            self.busy = False
             self._status('idle')
+            with self._goal_lock:
+                self.busy = False
 
 
 def main():

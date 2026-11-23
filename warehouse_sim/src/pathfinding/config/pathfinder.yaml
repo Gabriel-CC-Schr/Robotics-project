@@ -17,4 +17,8 @@
     lidar_plan_range: 4.0      # m; lidar hits farther than this are not used for planning
     obstacle_check_ahead: 2.5  # m of path checked for new obstacles each cycle
     replan_timeout: 20.0       # s without any valid path -> goal aborted
+    progress_timeout: 30.0     # s without measurable translation or rotation -> abort
+    progress_distance: 0.10    # m of translation resets the progress deadline
+    progress_yaw: 0.15         # rad of rotation resets the progress deadline
     control_rate: 10.0         # Hz
+    sensor_timeout: 1.0        # seconds; require fresh lidar and map -> base_link TF

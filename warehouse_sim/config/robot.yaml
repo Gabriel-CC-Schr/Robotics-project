@@ -10,6 +10,11 @@ platform:
   controller: ps4
   mcu:
     protocol: proton
+  extras:
+    ros_parameters:
+      ekf_node:
+        # EKF owns odom -> base_link. Two-robot Docker runners isolate Gazebo TF.
+        publish_tf: true
 sensors:
   lidar2d:
     - model: hokuyo_ust
