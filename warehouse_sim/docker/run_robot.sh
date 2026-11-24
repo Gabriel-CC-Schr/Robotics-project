@@ -27,10 +27,16 @@ esac
 NAV=false
 if [ "${1:-}" = nav ]; then NAV=true; shift; fi
 
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    docker build -t "$IMAGE" "$SIM_DIR/docker"
-fi
+docker info >/dev/null 2>&1 || {
+    echo "Docker is unavailable. Check the daemon and access permissions." >&2
+    exit 1
+}
+docker image inspect "$IMAGE" >/dev/null 2>&1 || {
+    echo "Missing image $IMAGE. Build it explicitly before launching." >&2
+    exit 1
+}
 
+source "$SIM_DIR/docker/ensure_single_world.sh"
 xhost +local:docker >/dev/null 2>&1 || true
 
 GPU_ARGS=()
@@ -48,10 +54,12 @@ exec docker run --rm "${TTY_ARGS[@]}" \
     -v /tmp/.X11-unix:/tmp/.X11-unix:rw \
     -v "$SIM_DIR":/warehouse_sim:ro \
     -v warehouse_robot_ws:/root/ws \
+    -v warehouse_gazebo_fuel:/root/.gz/fuel \
     "${GPU_ARGS[@]}" \
     "$IMAGE" \
     bash -c 'source /opt/ros/jazzy/setup.bash
              set -e
+             python3 /warehouse_sim/docker/configure_controller_timeouts.py
              mkdir -p /root/clearpath
              cp /warehouse_sim/config/robot.yaml /root/clearpath/robot.yaml
              if [ "$NAV" = true ]; then
@@ -64,7 +72,8 @@ exec docker run --rm "${TTY_ARGS[@]}" \
                  cp -r /warehouse_sim/src/interfaces /warehouse_sim/src/mission \
                        /warehouse_sim/src/pathfinding /root/ws/src/
                  cd /root/ws
-                 colcon build --packages-select warehouse_interfaces warehouse_mission warehouse_pathfinding \
+                 CMAKE_BUILD_PARALLEL_LEVEL=1 colcon build --executor sequential \
+                     --packages-select warehouse_interfaces warehouse_mission warehouse_pathfinding \
                      --event-handlers console_direct-
                  source /root/ws/install/setup.bash
              fi

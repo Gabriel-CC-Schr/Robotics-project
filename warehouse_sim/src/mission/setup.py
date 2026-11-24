@@ -19,5 +19,6 @@ setup(
     license='MIT',
     entry_points={'console_scripts': [
         'mission_manager = warehouse_mission.mission_manager:main',
+        'fleet_dispatcher = warehouse_mission.fleet_dispatcher:main',
     ]},
 )

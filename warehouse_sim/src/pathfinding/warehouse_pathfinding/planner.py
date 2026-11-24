@@ -207,7 +207,8 @@ def path_length(points):
 
 def plan(grid, cost, start_xy, goal_xy, snap_radius=0.6):
     """Plan from start to goal (map-frame metres). Returns (points, message).
-    points is a list of (x, y) or None on failure."""
+    points is a list of (x, y) or None on failure. A blocked start may snap
+    within snap_radius; a blocked goal is rejected rather than moved."""
     sr, sc = grid.world_to_cell(*start_xy)
     gr, gc = grid.world_to_cell(*goal_xy)
     if not grid.in_bounds(sr, sc):
@@ -221,18 +222,14 @@ def plan(grid, cost, start_xy, goal_xy, snap_radius=0.6):
             return None, 'start is inside an obstacle or blackout zone'
         sr, sc = s
     if not np.isfinite(cost[gr, gc]):
-        g = nearest_free(cost, gr, gc, snap)
-        if g is None:
-            return None, 'goal is inside an obstacle or blackout zone'
-        gr, gc = g
+        return None, 'goal is inside an obstacle or blackout zone'
     cells = astar(cost, (sr, sc), (gr, gc))
     if cells is None:
         return None, 'no path (blocked by obstacles or blackout zones)'
     cells = simplify(cells, cost)
     pts = [grid.cell_to_world(r, c) for r, c in cells]
     pts[0] = tuple(start_xy)
-    pts[-1] = grid.cell_to_world(gr, gc) if (gr, gc) != grid.world_to_cell(*goal_xy) \
-        else tuple(goal_xy)
+    pts[-1] = tuple(goal_xy)
     return pts, 'ok'
 
 
