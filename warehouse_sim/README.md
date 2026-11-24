@@ -1,5 +1,10 @@
 # Warehouse environment — ROS 2 Jazzy / Gazebo Harmonic
 
+**Checkpoint 2 teammates:** start with [TEAMMATE_GUIDE.md](TEAMMATE_GUIDE.md)
+on branch `santosh-two-robot-dispatcher`. It covers requirements, Docker setup,
+model caches, the verified two-robot demo and troubleshooting. The older
+warehouse/Blender and single-robot workflows below remain available separately.
+
 A **20 × 20 m warehouse**, with realistic _primitive-built_ industrial racks (posts, steel beams, decks, stored cartons), pallet loads, perimeter walls, pickup and delivery floor zones, and two test worlds. This package is a **first engineering prototype**, not a photorealistic final asset or a proven TIAGo/Nav2 demonstration.
 
 ## Contents
@@ -38,7 +43,7 @@ Transfer the whole `warehouse_sim` folder through Blue (SCP) or your team reposi
 
 ## Sharing changes with git (pull, commit, push)
 
-The team repository is [Gabriel-CC-Schr/Robotics-project](https://github.com/Gabriel-CC-Schr/Robotics-project). Work happens on the `warehouse-sim` branch and is merged into `main` through pull requests.
+The team repository is [Gabriel-CC-Schr/Robotics-project](https://github.com/Gabriel-CC-Schr/Robotics-project). The instructions below describe the older `warehouse-sim` workflow. For the current checkpoint use `santosh-two-robot-dispatcher` and the teammate guide; do not merge into `main` as part of setup.
 
 First time only, get a copy of the repository and set your name:
 
@@ -145,3 +150,196 @@ source /opt/ros/jazzy/setup.bash
 gz sim -r --render-engine ogre warehouse_sim/src/gazebo/worlds/warehouse_obstacle_demo.sdf
 gz model --list            # in a second terminal
 ```
+
+## Two robots on the HP
+
+For Checkpoint 2 scope, verification evidence, startup recovery, and the current
+demo procedure, use [CHECKPOINT_2.md](CHECKPOINT_2.md). The fresh-start two-robot
+navigation and assignment sequence passed live; teammate-machine setup is unverified.
+
+The two-robot runners use the existing `warehouse-ridgeback` Docker image.
+They require an accessible Docker daemon and an image built beforehand; they
+fail without starting a build when either is unavailable. Native Jazzy files
+on the host do not change this choice. These commands do not enable Docker at
+startup.
+
+Docker runs share the persistent `warehouse_gazebo_fuel` model-cache volume.
+The two-robot runners prepare and verify the selected world's Fuel models before
+starting ROS or Gazebo. The initial preparation requires internet access and
+prints progress for each asset; verified cached models are reused on subsequent
+starts. A failed download stops preparation rather than leaving robot spawners
+waiting for an unavailable world. Routine restarts retain this cache.
+
+`bash warehouse_sim/docker/checkpoint.sh start-nav` automatically saves a unique
+launch log and prints its path. `/tmp/checkpoint-latest-launch.txt` records the
+latest path. `bash warehouse_sim/docker/checkpoint.sh stop` stops only the
+identified project simulation container, avoiding long container-name commands.
+
+From the team repository root, once Docker is available:
+
+```bash
+# Spawn only; no navigation.
+./warehouse_sim/docker/run_two_robots.sh
+
+# AMCL + custom A* navigation; initially disable deliveries during validation.
+./warehouse_sim/docker/run_two_robots_nav.sh mission:=false
+```
+
+Both launch the editable `worlds/clearpath_warehouse.sdf`. Gazebo's file stem
+(`world`) and the SDF world name used for sensor bridges (`world_name`, default
+`warehouse`) are separate arguments. Spawn arguments `x1/y1/yaw1` and
+`x2/y2/yaw2` also initialize the matching robot's localization. Navigation
+accepts `map`, `nav_delay`, and `mission` overrides. The delay staggers startup;
+motion still waits for map, fresh scan and TF data. Builds run sequentially with
+one CMake build worker to reduce peak memory use.
+
+Namespaces are `/r100_0000` and `/r100_0001`, each with its own `tf`, `tf_static`,
+`navigate_to_pose`, `goal_pose`, and (when enabled) `deliver`. Set RViz's goal
+tool topic to `/r100_0000/goal_pose` or `/r100_0001/goal_pose` to select a robot.
+Use the selected namespace's TF topics for RViz as well. The older `jarvis
+shell/goal/deliver` commands target the single-robot container only. For this
+runner, use `docker exec -it ridgeback-two-robots-nav bash`, then source
+`/opt/ros/jazzy/setup.bash` and `/root/ws/install/setup.bash`.
+
+The two-robot Docker runners use the EKF for `odom -> base_link`. Their launch
+generation redirects each Gazebo odometry TF bridge to
+`/<namespace>/simulation/ground_truth_tf` for diagnostics, keeping that optional
+stream outside navigation TF. AMCL supplies `map -> odom`. A bridge publisher
+endpoint alone does not establish that the simulator is sending transforms.
+
+This workflow uses Nav2 AMCL and the NavigateToPose action interface, with our
+own planner/follower; it does not launch the full Nav2 navigation stack. Do not
+start a second navigation server for the same robot. A first fleet dispatcher
+is available as `ros2 run warehouse_mission fleet_dispatcher`; it chooses by
+straight-line distance. Live assignment success, failure/release, duplicate
+protection and overlapping reservations have passed. Traffic coordination
+is not implemented. See the checkpoint procedure before running the dispatcher.
+
+Lightweight regression tests (no Gazebo, containers, or ROS graph required):
+
+```bash
+source /opt/ros/jazzy/setup.bash
+ROS_LOG_DIR=/tmp/warehouse-regression-logs PYTHONDONTWRITEBYTECODE=1 \
+  python3 -m unittest discover -s warehouse_sim/tests -v
+```
+
+Tests use installed ROS Python message/launch libraries and substitute the
+unbuilt Deliver interface and action handles. They verify launch wiring, goal
+isolation, cancellation, data freshness, blocked-route behavior, wrapper
+preflight/arguments, and saved-map routes. They do not establish live controller
+activation, AMCL convergence, collision clearance, or two-robot driving.
+
+### HP baseline and first runtime milestone
+
+Before starting anything, open an Ubuntu terminal on the HP (outside Codex's
+sandbox) and run these read-only checks:
+
+```bash
+cd /home/para/robotics_project/team_repo
+git branch --show-current
+git status --short
+systemctl is-enabled docker.service docker.socket
+systemctl is-active docker.service docker.socket
+docker info --format '{{.ServerVersion}}'
+docker image inspect warehouse-ridgeback --format '{{.Id}} {{.Created}}'
+docker ps --format '{{.Names}} {{.Status}}'
+```
+
+Expected branch: `santosh-two-robot-dispatcher`; keep the existing modified files.
+Docker must answer and the image must exist before using a Docker runner. If
+Docker is inactive, return this output before changing its service state. A
+missing image, daemon connection failure, and a socket permission failure are
+separate conditions; none should trigger an automatic build. Check that another
+simulation is not already running before proceeding.
+
+Once prerequisites are available, milestone 1 uses one robot without navigation
+or a workspace build. In the first Ubuntu terminal:
+
+```bash
+set -o pipefail
+./warehouse_sim/docker/run_robot.sh clearpath rviz:=false 2>&1 \
+  | tee /tmp/warehouse-one-robot-launch.log
+```
+
+Expect one warehouse and one Ridgeback. Appearance alone is insufficient. In a
+second terminal, enter the running container and check controller activation,
+fresh sensor messages, and odometry TF:
+
+```bash
+docker exec -it ridgeback-sim bash
+source /opt/ros/jazzy/setup.bash
+ros2 control list_controllers -c /r100_0000/controller_manager
+timeout 10s ros2 topic echo --once --qos-reliability best_effort \
+  /r100_0000/sensors/lidar2d_0/scan sensor_msgs/msg/LaserScan
+timeout 10s ros2 topic echo --once /r100_0000/platform/odom nav_msgs/msg/Odometry
+timeout 10s ros2 run tf2_ros tf2_echo odom base_link --ros-args \
+  -r /tf:=/r100_0000/tf -r /tf_static:=/r100_0000/tf_static \
+  -p use_sim_time:=true
+```
+
+Both `joint_state_broadcaster` and `platform_velocity_controller` should be
+`active`. Scan and odometry should arrive within ten seconds, with advancing
+simulation timestamps. TF should print repeatedly; timeout exit code 124 is
+expected for that continuously running command. If any check fails, return its
+output and the last 80 lines of `/tmp/warehouse-one-robot-launch.log`. Do not
+start a second simulation. Stop this launch with Ctrl+C in its first terminal
+before moving to the two-robot milestone.
+
+Historical HP logs contain a Gazebo GUI exit code 139 from a TurtleBot run;
+this is not proof of a Clearpath or driver defect. The installed native stack
+is Jazzy with Gazebo Sim 8.15.0 and Clearpath 2.9.4; native Nav2 bringup/AMCL
+packages were absent during inspection. Container versions remain unverified.
+
+### Native two-robot launch (college computer)
+
+The source launch files now default to `~/clearpath1/` and `~/clearpath2/`,
+with `generate:=true`. Each setup directory must already contain its own
+`robot.yaml` with a distinct namespace. Generation updates derived Clearpath
+files; it does not replace `robot.yaml`. Docker runners explicitly retain their
+`/root/clearpath1/`, `/root/clearpath2/`, and `generate:=false` settings after
+pre-generation.
+
+After the source changes are present on the college machine, from an Ubuntu
+terminal with no other simulation running:
+
+```bash
+cd /home/ee/robotics_project/team_repo/warehouse_sim
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+ros2 launch "$PWD/launch/two_robot.launch.py"
+```
+
+This is a source-file launch; the top-level two-robot launch files are not yet
+installed as package launch files. Test spawning and both controller managers
+before starting navigation. In a second sourced terminal:
+
+```bash
+ros2 control list_controllers -c /r100_0000/controller_manager
+ros2 control list_controllers -c /r100_0001/controller_manager
+```
+
+Each must report active `platform_velocity_controller` and
+`joint_state_broadcaster`. Entity creation alone does not pass this check. If
+services remain unavailable, inspect the original college launch log before
+changing controller-manager launch behavior:
+
+```bash
+rg -n -i -C 4 'gz_ros2_control|controller_manager|plugin|exception|error|failed' \
+  ~/two_robot_native.log
+```
+
+Once controllers, sensors, odometry and independent movement pass, stop the
+spawn-only launch before starting navigation. Rebuild the changed packages
+with low parallelism, then launch once:
+
+```bash
+CMAKE_BUILD_PARALLEL_LEVEL=1 colcon build --symlink-install --executor sequential \
+  --packages-select warehouse_pathfinding warehouse_mission
+source install/setup.bash
+ros2 launch "$PWD/launch/two_robot_nav.launch.py" mission:=false
+```
+
+Both robots still need live localization and navigation verification. Valid
+static-map routes and passing unit tests do not establish these milestones.
+Velodyne and AprilTag integration are deferred while validating two-robot
+operation; the existing Hokuyo sensor configuration remains in use.

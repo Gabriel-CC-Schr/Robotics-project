@@ -14,7 +14,8 @@ def load_map_yaml(path):
     image = meta['image']
     if not os.path.isabs(image):
         image = os.path.join(os.path.dirname(os.path.abspath(path)), image)
-    raw = open(image, 'rb').read()
+    with open(image, 'rb') as image_file:
+        raw = image_file.read()
     m = re.match(rb'P5\s+(?:#[^\n]*\n\s*)*(\d+)\s+(?:#[^\n]*\n\s*)*(\d+)\s+(?:#[^\n]*\n\s*)*(\d+)\s', raw)
     if not m:
         raise ValueError(f'{image}: only binary PGM (P5) maps are supported')
