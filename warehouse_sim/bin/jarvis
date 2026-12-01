@@ -30,10 +30,13 @@ Robot (Docker):
                        clearpath_original = the unedited world from the clearpath_gz package.
                        nav: also start AMCL localization + the A* pathfinder.
                        args: rviz:=true x:= y:= yaw:= mission:=false nav_delay:=
+                       beams: with nav, open RViz showing the 3D lidar beams
   ridgeback ...        Same as robot
   robots [nav] [args]  Spawn TWO robots in the project world (config/robot.yaml, robot2.yaml).
                        nav: also start AMCL + the A* pathfinder for each robot.
                        args: rviz:=true x1:= y1:= yaw1:= x2:= y2:= yaw2:= mission:=false nav_delay:=
+                       beams: with nav, open RViz showing the 3D lidar beams, e.g.
+                         jarvis robots nav beams
   shell                Open a shell in the running robot container
   deliver [ROBOT] [PICKUP DROPOFF]
                        Send a Deliver goal (default: pickup_A delivery_B; nav only).
@@ -215,6 +218,7 @@ ARGS=()
 for arg in "$@"; do
     case "$arg" in
         --ogre) RENDER=ogre ;;
+        beams) ARGS+=(beams:=true) ;;
         -h|--help) ARGS+=(help) ;;
         *) ARGS+=("$arg") ;;
     esac

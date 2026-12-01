@@ -132,9 +132,12 @@ jarvis goal robot1 2 0 robot2 -3 1.5     # both drive at the same time
 jarvis where robot2
 
 jarvis robots nav x1:=-4.0 y1:=0.0 x2:=4.0 y2:=0.0   # spawn them 8 m apart instead
+jarvis robots nav beams                  # also open RViz showing the 3D lidar beams
 ```
 
 `jarvis robots nav` starts both robots in Clearpath's warehouse: `robot1` (`config/robot.yaml`, namespace `r100_0000`) at (0, 0) and `robot2` (`config/robot2.yaml`, namespace `r100_0001`) at (2, 0). Change the spawn poses with `x1:= y1:= yaw1:= x2:= y2:= yaw2:=`. Wait until both pathfinders are up before sending goals. Several goals in one command run at the same time, and Ctrl+C cancels all of them. A goal without a robot name goes to `robot1`. The robots don't avoid each other yet, so send them to goals whose paths don't cross. Build the Docker image first (`jarvis rebuild`); `jarvis robots` won't build it for you.
+
+Add `beams` (works with `jarvis robot nav` too) to open an RViz window that shows what each Velodyne sees, for illustration: the 3D point cloud coloured by height, the flattened scan navigation uses (white dots), rays from each sensor to what it hits (red for robot1, blue for robot2) and each robot's planned path. It's for display only and doesn't affect navigation. The RViz window appears once navigation starts, about 20 seconds after Gazebo.
 
 `jarvis` picks the first Gazebo it finds: `/opt/ros/jazzy`, then the `gz-harmonic` micromamba env, then Docker. Force one with `JARVIS_BACKEND=ros|mamba|docker`, and check the choice with `jarvis backend`. Only one world can run at a time; `jarvis` refuses to start a second one.
 

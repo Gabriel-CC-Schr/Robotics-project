@@ -22,5 +22,6 @@ setup(
       license='MIT', entry_points={'console_scripts': [
         'pathfinder = warehouse_pathfinding.pathfinder_node:main',
         'plan_offline = warehouse_pathfinding.plan_offline:main',
+        'beam_viewer = warehouse_pathfinding.beam_viewer:main',
     ]},
 )

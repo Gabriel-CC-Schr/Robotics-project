@@ -2,6 +2,7 @@
 optionally with AMCL localization + our A* pathfinder (nav:=true).
 
 ros2 launch robot.launch.py world:=clearpath nav:=true rviz:=true
+ros2 launch robot.launch.py nav:=true beams:=true   # also show the lidar beams in RViz
 
 world:
   clearpath           PROJECT WORLD (default): Clearpath's warehouse, our editable
@@ -22,6 +23,8 @@ warehouse_pathfinding packages must be built and sourced (run_robot.sh does it).
 """
 import os
 from pathlib import Path
+
+import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -76,7 +79,15 @@ def _launch(context):
                 get_package_share_directory('warehouse_pathfinding'), 'launch', 'pathfinding.launch.py')),
             launch_arguments={'world': zones_key, 'map': str(map_yaml), 'setup_path': setup_path,
                               'x': x, 'y': y, 'yaw': yaw, 'mission': cfg('mission')}.items())
-        actions.append(TimerAction(period=float(cfg('nav_delay')), actions=[pathfinding]))
+        nav = [pathfinding]
+        if cfg('beams') == 'true':
+            with open(os.path.join(setup_path, 'robot.yaml')) as f:
+                ns = yaml.safe_load(f)['system']['ros2']['namespace']
+            nav.append(IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(os.path.join(
+                    get_package_share_directory('warehouse_pathfinding'), 'launch', 'beams.launch.py')),
+                launch_arguments={'robots': ns}.items()))
+        actions.append(TimerAction(period=float(cfg('nav_delay')), actions=nav))
     return actions
 
 
@@ -85,6 +96,8 @@ def generate_launch_description():
         DeclareLaunchArgument('world', default_value='clearpath', choices=list(WORLDS)),
         DeclareLaunchArgument('nav', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('rviz', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('beams', default_value='false', choices=['true', 'false'],
+                              description='With nav: open RViz showing the lidar beams'),
         DeclareLaunchArgument('mission', default_value='true', choices=['true', 'false'],
                               description='Start mission_manager (our worlds only)'),
         DeclareLaunchArgument('setup_path', default_value='/root/clearpath/',

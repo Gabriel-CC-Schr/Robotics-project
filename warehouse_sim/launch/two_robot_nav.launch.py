@@ -8,6 +8,7 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, TimerAction
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 
@@ -31,6 +32,8 @@ def generate_launch_description():
         DeclareLaunchArgument("z", default_value="0.15"),
         DeclareLaunchArgument("nav_delay", default_value="20.0"),
         DeclareLaunchArgument("mission", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("beams", default_value="false", choices=["true", "false"],
+                              description="Open RViz showing the lidar beams (illustration)"),
     ]
     base_launch = GroupAction([IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(sim_dir / "launch/two_robot.launch.py")),
@@ -55,6 +58,11 @@ def generate_launch_description():
                 "mission": cfg("mission"),
             }.items(),
         )]))
+    navigation.append(IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(Path(get_package_share_directory("warehouse_pathfinding"))
+                                          / "launch/beams.launch.py")),
+        launch_arguments={"robots": "r100_0000,r100_0001"}.items(),
+        condition=IfCondition(cfg("beams"))))
     return LaunchDescription(arguments + [
         base_launch, TimerAction(period=cfg("nav_delay"), actions=navigation),
     ])

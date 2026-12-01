@@ -68,8 +68,11 @@ class LaunchTests(unittest.TestCase):
             'setup_path_1': '/tmp/one/', 'setup_path_2': '/tmp/two/',
             'x1': '-1.0', 'x2': '4.0', 'map': '/tmp/test.yaml', 'mission': 'false',
         })
-        base, first, second = launches
+        base, first, second, beams = launches
         self.assertEqual(base[0], str(ROOT / 'launch/two_robot.launch.py'))
+        # Optional RViz beam view (only started with beams:=true).
+        self.assertEqual(beams[0], str(ROOT / 'src/pathfinding/launch/beams.launch.py'))
+        self.assertEqual(beams[1]['robots'], 'r100_0000,r100_0001')
         for navigation, setup, x in ((first, '/tmp/one/', '-1.0'),
                                      (second, '/tmp/two/', '4.0')):
             self.assertEqual(navigation[1]['setup_path'], setup)
