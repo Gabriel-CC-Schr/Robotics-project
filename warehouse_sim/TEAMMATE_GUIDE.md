@@ -261,7 +261,8 @@ demo; label it as a recording.
   nearest available selection, reservations, terminal result handling and status.
 - `docker/submit_task.py`: retries the same request ID until acknowledged.
 
-Current sensors are the configured Hokuyo 2D lidars. Velodyne/camera/AprilTags,
+Current sensors are the configured Velodyne VLP-16 3D lidars (no 2D lidar).
+Camera/AprilTags,
 physical pickup/delivery and advanced traffic coordination are deferred.
 Assignment uses straight-line distance, not shortest planned path; navigation
 then checks reachability. There is no persistent task database, queue, automatic

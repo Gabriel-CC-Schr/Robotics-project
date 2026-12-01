@@ -8,7 +8,8 @@ SIM_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 PROJECT_WORLD="worlds/clearpath_warehouse.sdf"
 OTHER_WORLDS="src/other_worlds/worlds"
 IMAGE=warehouse-ridgeback
-CONTAINER=ridgeback-sim
+# Robot containers, from docker/run_robot.sh and docker/run_two_robots*.sh.
+CONTAINERS=(ridgeback-sim ridgeback-two-robots-nav ridgeback-two-robots)
 MAMBA_ENV="${JARVIS_MAMBA_ENV:-gz-harmonic}"
 export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$HOME/micromamba}"
 
@@ -30,12 +31,19 @@ Robot (Docker):
                        nav: also start AMCL localization + the A* pathfinder.
                        args: rviz:=true x:= y:= yaw:= mission:=false nav_delay:=
   ridgeback ...        Same as robot
+  robots [nav] [args]  Spawn TWO robots in the project world (config/robot.yaml, robot2.yaml).
+                       nav: also start AMCL + the A* pathfinder for each robot.
+                       args: rviz:=true x1:= y1:= yaw1:= x2:= y2:= yaw2:= mission:=false nav_delay:=
   shell                Open a shell in the running robot container
-  deliver [PICKUP DROPOFF]
+  deliver [ROBOT] [PICKUP DROPOFF]
                        Send a Deliver goal (default: pickup_A delivery_B; nav only).
                        Stations: src/mission/config/stations_clearpath.yaml (project world)
-  goal X Y [YAW]       Drive to (X, Y) on the map, YAW in radians (any world, nav only)
-  where                Print the robot pose on the map (map -> base_link, nav only)
+  goal [ROBOT] X Y [YAW] [ROBOT X Y [YAW] ...]
+                       Drive to (X, Y) on the map, YAW in radians (any world, nav only).
+                       Several goals run at the same time, e.g.
+                         jarvis goal robot1 2 0 robot2 -3 1.5
+  where [ROBOT]        Print the robot pose on the map (map -> base_link, nav only)
+  ROBOT                robot1 (default) or robot2, or a namespace like r100_0001
   rebuild              Rebuild the Docker image (after the Dockerfile changes)
 
 Offline (no ROS):
@@ -148,18 +156,53 @@ launch_world() {
     run_gz "${args[@]}" "$world_path"
 }
 
+# $1: robot number (1 = config/robot.yaml, N = config/robotN.yaml)
 robot_namespace() {
-    awk '/namespace:/ {print $2; exit}' "$SIM_DIR/config/robot.yaml"
+    local cfg="$SIM_DIR/config/robot.yaml"
+    [ "${1:-1}" = 1 ] || cfg="$SIM_DIR/config/robot$1.yaml"
+    [ -f "$cfg" ] || die "no config for robot$1 ($cfg)"
+    awk '/namespace:/ {print $2; exit}' "$cfg"
+}
+
+# Print the namespace for a ROBOT argument (robot1, robot2, r100_0001, ...); fail if it isn't one.
+parse_robot() {
+    local cfg
+    if [[ "$1" =~ ^robot([0-9]+)$ ]]; then
+        [ "${BASH_REMATCH[1]}" = 1 ] || [ -f "$SIM_DIR/config/robot${BASH_REMATCH[1]}.yaml" ] || return 1
+        robot_namespace "${BASH_REMATCH[1]}"
+        return
+    fi
+    for cfg in "$SIM_DIR"/config/robot*.yaml; do
+        [ "$(awk '/namespace:/ {print $2; exit}' "$cfg")" = "$1" ] && { echo "$1"; return; }
+    done
+    return 1
+}
+
+running_container() {
+    local name
+    for name in "${CONTAINERS[@]}"; do
+        [ "$(docker container inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ] \
+            && { echo "$name"; return 0; }
+    done
+    return 1
+}
+
+# Fail early when a goal names a robot the running simulation doesn't have.
+check_robot_running() {
+    [ "$1" = "$(robot_namespace 1)" ] && return
+    [ "$(running_container)" != ridgeback-sim ] \
+        || die "only one robot is running. For two robots start: jarvis robots nav"
 }
 
 # Run a command inside the running robot container with ROS and our workspace sourced.
 in_container() {
     require_docker
-    docker container inspect "$CONTAINER" >/dev/null 2>&1 \
-        || die "the robot is not running. Start it first, e.g.: jarvis robot nav"
+    local container
+    container="$(running_container)" \
+        || die "the robot is not running. Start it first, e.g.: jarvis robot nav  (or: jarvis robots nav)"
     local tty=(-i)
     [ -t 0 ] && tty=(-it)
-    docker exec "${tty[@]}" "$CONTAINER" bash -c \
+    docker exec "${tty[@]}" "$container" bash -c \
         'source /opt/ros/jazzy/setup.bash
          [ -f /root/ws/install/setup.bash ] && source /root/ws/install/setup.bash
          exec "$@"' bash "$@"
@@ -201,27 +244,67 @@ case "${1:-}" in
         [ "${1:-}" = warehouse ] && { shift; set -- ours "$@"; }
         exec "$SIM_DIR/docker/run_robot.sh" "$@"
         ;;
+    robots)
+        refuse_if_running
+        require_docker
+        shift
+        if [ "${1:-}" = nav ]; then
+            shift
+            exec "$SIM_DIR/docker/run_two_robots_nav.sh" "$@"
+        fi
+        exec "$SIM_DIR/docker/run_two_robots.sh" "$@"
+        ;;
     shell)
         in_container bash
         ;;
     deliver)
-        pickup="${2:-pickup_A}"
-        dropoff="${3:-delivery_B}"
-        ns="$(robot_namespace)"
+        shift
+        ns="$(robot_namespace 1)"
+        if [ $# -gt 0 ] && robot="$(parse_robot "$1")"; then ns="$robot"; shift; fi
+        check_robot_running "$ns"
+        pickup="${1:-pickup_A}"
+        dropoff="${2:-delivery_B}"
         in_container ros2 action send_goal --feedback "/$ns/deliver" \
             warehouse_interfaces/action/Deliver "{pickup: $pickup, dropoff: $dropoff}"
         ;;
     goal)
-        x="${2:-}" y="${3:-}" yaw="${4:-0.0}"
-        is_number "$x" && is_number "$y" && is_number "$yaw" || die "usage: jarvis goal X Y [YAW]"
-        read -r qz qw < <(awk -v t="$yaw" 'BEGIN { printf "%.6f %.6f\n", sin(t / 2), cos(t / 2) }')
-        ns="$(robot_namespace)"
-        in_container ros2 action send_goal --feedback "/$ns/navigate_to_pose" \
-            nav2_msgs/action/NavigateToPose \
-            "{pose: {header: {frame_id: map}, pose: {position: {x: $x, y: $y}, orientation: {z: $qz, w: $qw}}}}"
+        shift
+        usage_goal="usage: jarvis goal [ROBOT] X Y [YAW] [ROBOT X Y [YAW] ...]"
+        goals=()    # namespace, goal message, namespace, goal message, ...
+        while [ $# -gt 0 ]; do
+            ns="$(robot_namespace 1)"
+            if robot="$(parse_robot "$1")"; then ns="$robot"; shift
+            elif ! is_number "$1"; then die "unknown robot '$1' ($usage_goal)"
+            fi
+            x="${1:-}" y="${2:-}" yaw=0.0
+            is_number "$x" && is_number "$y" || die "$usage_goal"
+            shift 2
+            if [ $# -gt 0 ] && is_number "$1"; then yaw="$1"; shift; fi
+            check_robot_running "$ns"
+            read -r qz qw < <(awk -v t="$yaw" 'BEGIN { printf "%.6f %.6f\n", sin(t / 2), cos(t / 2) }')
+            goals+=("$ns" "{pose: {header: {frame_id: map}, pose: {position: {x: $x, y: $y}, orientation: {z: $qz, w: $qw}}}}")
+        done
+        [ ${#goals[@]} -gt 0 ] || die "$usage_goal"
+        if [ ${#goals[@]} -eq 2 ]; then
+            in_container ros2 action send_goal --feedback "/${goals[0]}/navigate_to_pose" \
+                nav2_msgs/action/NavigateToPose "${goals[1]}"
+        else
+            # One process group in the container, so Ctrl+C cancels every goal.
+            in_container bash -c '
+                while [ $# -gt 0 ]; do
+                    ros2 action send_goal --feedback "/$1/navigate_to_pose" \
+                        nav2_msgs/action/NavigateToPose "$2" 2>&1 | sed -u "s|^|[$1] |" &
+                    shift 2
+                done
+                wait' bash "${goals[@]}"
+        fi
         ;;
     where)
-        ns="$(robot_namespace)"
+        ns="$(robot_namespace 1)"
+        if [ -n "${2:-}" ]; then
+            ns="$(parse_robot "$2")" || die "usage: jarvis where [ROBOT]"
+        fi
+        check_robot_running "$ns"
         in_container ros2 run tf2_ros tf2_echo map base_link \
             --ros-args -r "/tf:=/$ns/tf" -r "/tf_static:=/$ns/tf_static" -p use_sim_time:=true
         ;;

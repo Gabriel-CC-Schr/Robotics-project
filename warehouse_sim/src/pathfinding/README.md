@@ -5,7 +5,7 @@
 | Name | Type | Direction |
 |---|---|---|
 | `map` | nav_msgs/OccupancyGrid | in (map_server from AMCL localization) |
-| `sensors/lidar2d_0/scan` | sensor_msgs/LaserScan | in (live obstacles, safety stop) |
+| `sensors/lidar3d_0/flat_scan` | sensor_msgs/LaserScan | in (live obstacles, safety stop). The Velodyne's `sensors/lidar3d_0/points` flattened by `pointcloud_to_laserscan` (0.1–2.0 m above the floor), started by `pathfinding.launch.py` |
 | `tf` `map → base_link` | TF | in (AMCL) |
 | `goal_pose` | geometry_msgs/PoseStamped | in (RViz **2D Goal Pose**, set the tool topic to the selected robot's namespace) |
 | `navigate_to_pose` | nav2_msgs/action/NavigateToPose | action server (same as Nav2) |
@@ -34,7 +34,7 @@
 
 The node uses pure-pursuit-style following with a 0.6 m lookahead. The
 Ridgeback is holonomic, so it moves straight toward the lookahead point while
-turning to face its direction of travel (the lidar is on the front). Near the
+turning to face its direction of travel. Near the
 goal it turns to the requested heading. Each cycle it checks the next 2.5 m of
 path against the latest scan and replans if something is in the way. The goal
 is aborted after `replan_timeout` seconds with no valid path.

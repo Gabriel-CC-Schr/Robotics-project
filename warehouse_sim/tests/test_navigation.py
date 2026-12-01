@@ -127,7 +127,7 @@ class NavigationTests(unittest.TestCase):
         node.tf_buffer.lookup_transform.return_value = transform
         scan = LaserScan()
         scan.header.stamp = Time(seconds=9.5).to_msg()
-        scan.header.frame_id = 'lidar2d_0_laser'
+        scan.header.frame_id = 'base_link'
         scan.range_min, scan.range_max = 0.05, 25.0
         scan.ranges = [float('nan'), -1.0]
         node.on_scan(scan)
