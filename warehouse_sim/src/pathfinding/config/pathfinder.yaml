@@ -22,3 +22,14 @@
     progress_yaw: 0.15         # rad of rotation resets the progress deadline
     control_rate: 10.0         # Hz
     sensor_timeout: 1.0        # seconds; require fresh lidar and map -> base_link TF
+
+    # Velodyne (3D lidar) obstacles. Points between these heights above base_link
+    # are flattened to 2D and treated like 2D lidar hits. Check the cloud in RViz.
+    use_cloud: true
+    cloud_topic: sensors/lidar3d_0/points   # check: ros2 topic list | grep lidar3d
+    cloud_min_z: 0.10         # m; drops the floor
+    cloud_max_z: 1.80         # m; ignores the ceiling and high racking
+    # Unexpected obstacles (people, the other robot): stop, wait block_wait seconds
+    # for them to move, then replan. block_wait is set per robot by
+    # two_robot_nav.launch.py (default 2.0 s here and in pathfinding.launch.py).
+    blocked_timeout: 60.0     # s blocked in total before the goal fails

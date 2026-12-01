@@ -31,6 +31,10 @@ def generate_launch_description():
         DeclareLaunchArgument("z", default_value="0.15"),
         DeclareLaunchArgument("nav_delay", default_value="20.0"),
         DeclareLaunchArgument("mission", default_value="true", choices=["true", "false"]),
+        # Seconds each robot waits for an unexpected obstacle before replanning.
+        # Different values so two robots that meet do not both detour at once.
+        DeclareLaunchArgument("block_wait1", default_value="2.0"),
+        DeclareLaunchArgument("block_wait2", default_value="5.0"),
     ]
     base_launch = GroupAction([IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(sim_dir / "launch/two_robot.launch.py")),
@@ -53,6 +57,7 @@ def generate_launch_description():
                 "y": cfg(f"y{index}"),
                 "yaw": cfg(f"yaw{index}"),
                 "mission": cfg("mission"),
+                "block_wait": cfg(f"block_wait{index}"),
             }.items(),
         )]))
     return LaunchDescription(arguments + [

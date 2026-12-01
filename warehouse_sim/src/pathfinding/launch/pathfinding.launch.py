@@ -53,6 +53,7 @@ def _nodes(context):
             'zones_file': cfg('zones'),
             'publish_initial_pose': True,
             'initial_pose': [float(cfg('x')), float(cfg('y')), float(cfg('yaw'))],
+            'block_wait': float(cfg('block_wait')),
         }])
 
     actions = [localization, TimerAction(period=3.0, actions=[pathfinder])]
@@ -81,5 +82,7 @@ def generate_launch_description():
         DeclareLaunchArgument('y', default_value='0.0'),
         DeclareLaunchArgument('yaw', default_value='0.0'),
         DeclareLaunchArgument('mission', default_value='true', choices=['true', 'false']),
+        # Seconds to wait for an unexpected obstacle to move before replanning.
+        DeclareLaunchArgument('block_wait', default_value='2.0'),
         OpaqueFunction(function=_nodes),
     ])

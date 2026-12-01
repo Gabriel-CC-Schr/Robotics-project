@@ -46,12 +46,16 @@ def pathfinder():
                   progress_distance=0.1, progress_yaw=0.15,
                   xy_goal_tolerance=0.15, yaw_goal_tolerance=0.15,
                   lookahead=0.6, max_linear_speed=0.5, max_angular_speed=1.0,
-                  holonomic=True)
+                  holonomic=True, block_wait=2.0, blocked_timeout=60.0)
     node.P = params.__getitem__
     node.lock = threading.Lock()
     node.active = False
     node.scan_received = node.scan_stamp = None
     node.scan_xy = node.scan_robot = np.zeros((0, 2))
+    node.cloud_xy = node.cloud_robot = np.zeros((0, 2))
+    node.cloud_received = None
+    node.state = node.state_reason = None
+    node.state_pub = Mock()
     node.get_logger = Mock(return_value=Mock())
     node.get_clock = Mock(return_value=NS(now=lambda: Time(seconds=10, clock_type=ClockType.ROS_TIME)))
     node.publish_costmap = Mock()

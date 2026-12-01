@@ -48,6 +48,7 @@ class Robot:
     item: str = None
     external_busy: bool = False
     quarantine: str = ''
+    nav_state: str = 'unknown'  # from /<robot>/nav_state: IDLE, MOVING, BLOCKED, ...
 
 
 @dataclass
@@ -90,6 +91,9 @@ class FleetDispatcher(Node):
                 buffer, node, TransformListener(buffer, node))
             self.create_subscription(GoalStatusArray, f'/{name}/navigate_to_pose/_action/status',
                                      lambda msg, name=name: self.on_robot_status(name, msg), latched)
+            # What the robot's pathfinder is doing (MOVING, BLOCKED, REPLANNING...).
+            self.create_subscription(String, f'/{name}/nav_state',
+                                     lambda msg, name=name: self.on_nav_state(name, msg), latched)
         self.create_subscription(String, '/fleet/tasks', self.on_task, 10)
         self.create_timer(1.0, self.tick)
         self.emit('ready', reason='Straight-line assignment; navigation validates reachability')
@@ -114,6 +118,14 @@ class FleetDispatcher(Node):
             entry.status in (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING,
                              GoalStatus.STATUS_CANCELING) for entry in message.status_list)
 
+    def on_nav_state(self, name, message):
+        try:
+            state = json.loads(message.data).get('state', 'unknown')
+        except (ValueError, AttributeError):
+            return
+        self.robots[name].nav_state = str(state)
+        self.publish_status()
+
     def emit(self, event, item=None, reason=''):
         self.last_event = {'event': event, 'item': item, 'reason': reason}
         self.get_logger().info(json.dumps(self.last_event))
@@ -125,7 +137,7 @@ class FleetDispatcher(Node):
         snapshot['robots'] = {
             name: {'state': ('uncertain' if r.quarantine else 'busy' if r.item or r.external_busy
                              else 'available' if name in poses else 'unavailable'),
-                   'item': r.item, 'reason': r.quarantine}
+                   'item': r.item, 'reason': r.quarantine, 'nav_state': r.nav_state}
             for name, r in self.robots.items()}
         snapshot['tasks'] = {
             item: {'robot': t.robot, 'state': t.state, 'reason': t.reason}
