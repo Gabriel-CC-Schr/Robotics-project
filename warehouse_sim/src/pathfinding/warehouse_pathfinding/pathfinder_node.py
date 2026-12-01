@@ -19,6 +19,7 @@ Outputs
 Action server
   navigate_to_pose          nav2_msgs/action/NavigateToPose
 """
+import json
 import math
 import threading
 import time
@@ -37,7 +38,9 @@ from rclpy.node import Node
 from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
                        qos_profile_sensor_data)
 from rclpy.time import Time
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs_py import point_cloud2
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -56,6 +59,15 @@ def wrap(a):
 
 def clamp(v, lim):
     return max(-lim, min(lim, v))
+
+
+def filter_cloud(xy, z, min_z, max_z, self_box):
+    """Velodyne points worth treating as obstacles: inside the height band and
+    not on the robot itself. xy (N x 2) and z (N) are in base_link. Returns a mask."""
+    hx, hy = self_box
+    in_band = (z > min_z) & (z < max_z)
+    outside_body = (np.abs(xy[:, 0]) > hx) | (np.abs(xy[:, 1]) > hy)
+    return in_band & outside_body
 
 
 class Pathfinder(Node):
@@ -93,6 +105,17 @@ class Pathfinder(Node):
         p('sensor_timeout', 1.0)                # seconds; stop on stale scan or TF
         p('publish_initial_pose', False)
         p('initial_pose', [0.0, 0.0, 0.0])
+        # Velodyne (3D lidar): points between cloud_min_z and cloud_max_z above
+        # base_link are flattened to 2D and used exactly like 2D lidar hits.
+        p('use_cloud', True)
+        p('cloud_topic', 'sensors/lidar3d_0/points')
+        p('cloud_min_z', 0.10)  # m; drops the floor. Tune by viewing the cloud in RViz
+        p('cloud_max_z', 1.80)  # m; ignores the ceiling and high racking
+        # Unexpected obstacles (people, the other robot): stop, wait this long for
+        # them to move, then replan around them. Give each robot a different value
+        # so two robots that meet do not both detour at the same moment.
+        p('block_wait', 2.0)  # s
+        p('blocked_timeout', 60.0)  # s blocked in total before the goal fails
         self.P = lambda name: self.get_parameter(name).value
 
         self.zones = load_zones(self.P('zones_file'), self.P('world'))
@@ -107,6 +130,10 @@ class Pathfinder(Node):
         self.scan_robot = np.zeros((0, 2))  # latest lidar hits, base frame
         self.scan_received = None
         self.scan_stamp = None
+        self.cloud_xy = np.zeros((0, 2))  # latest Velodyne hits, map frame
+        self.cloud_robot = np.zeros((0, 2))  # latest Velodyne hits, base frame
+        self.cloud_received = None
+        self.state = self.state_reason = None  # published on nav_state
         self.active = False
 
         cb = ReentrantCallbackGroup()
@@ -118,11 +145,18 @@ class Pathfinder(Node):
         self.create_subscription(OccupancyGrid, 'map', self.on_map, latched, callback_group=cb)
         self.create_subscription(LaserScan, 'sensors/lidar2d_0/scan', self.on_scan,
                                  qos_profile_sensor_data, callback_group=cb)
+        if self.P('use_cloud'):
+            self.create_subscription(PointCloud2, self.P('cloud_topic'), self.on_cloud,
+                                     qos_profile_sensor_data, callback_group=cb)
         self.create_subscription(PoseStamped, 'goal_pose', self.on_rviz_goal, 10, callback_group=cb)
         self.cmd_pub = self.create_publisher(TwistStamped, 'cmd_vel', 10)
         self.path_pub = self.create_publisher(Path, 'plan', latched)
         self.zone_pub = self.create_publisher(MarkerArray, 'blackout_zones', latched)
         self.cost_pub = self.create_publisher(OccupancyGrid, 'pathfinding/costmap', latched)
+        # What this robot is doing (IDLE, MOVING, BLOCKED, REPLANNING, FAILED), as
+        # JSON {state, reason}; the fleet dispatcher shows it in /fleet/status.
+        self.state_pub = self.create_publisher(String, 'nav_state', latched)
+        self.set_state('IDLE')
 
         self.server = ActionServer(self, NavigateToPose, 'navigate_to_pose', self.execute,
                                    goal_callback=self.on_goal,
@@ -189,6 +223,54 @@ class Pathfinder(Node):
             self.scan_stamp = stamp
             self.scan_received = time.monotonic()
 
+    def on_cloud(self, msg):
+        """Velodyne PointCloud2 -> 2D obstacle points, like on_scan does for the 2D lidar."""
+        xyz = point_cloud2.read_points_numpy(msg, field_names=('x', 'y', 'z'), skip_nans=True)
+        if xyz.size == 0:
+            return
+        xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
+        try:
+            stamp = Time.from_msg(msg.header.stamp)
+            t_base = self.tf_buffer.lookup_transform(self.P('base_frame'), msg.header.frame_id, stamp,
+                                                     timeout=Duration(seconds=0.1))
+            t_map = self.tf_buffer.lookup_transform(self.P('map_frame'), msg.header.frame_id, stamp,
+                                                    timeout=Duration(seconds=0.1))
+        except TransformException:
+            return
+        base_xy = self._apply(t_base, xyz[:, :2])
+        # The Velodyne is mounted level (rpy 0 in robot.yaml): height is just an offset.
+        base_z = xyz[:, 2] + t_base.transform.translation.z
+        keep = filter_cloud(base_xy, base_z, self.P('cloud_min_z'), self.P('cloud_max_z'),
+                            self.P('self_filter'))
+        base_xy, sensor_xy = base_xy[keep], xyz[keep, :2]
+        if len(base_xy):
+            # One point per 5 cm cell: a VLP-16 gives ~30k points, this keeps checks fast.
+            _, first = np.unique(np.round(base_xy / 0.05).astype(np.int64), axis=0, return_index=True)
+            base_xy, sensor_xy = base_xy[first], sensor_xy[first]
+        with self.lock:
+            self.cloud_robot = base_xy
+            self.cloud_xy = self._apply(t_map, sensor_xy)
+            self.cloud_received = time.monotonic()
+
+    def obstacles(self, frame):
+        """2D lidar hits plus fresh Velodyne hits, in the 'map' or 'robot' frame.
+        A stale or missing Velodyne is ignored: the 2D lidar alone still works."""
+        with self.lock:
+            scan = self.scan_xy if frame == 'map' else self.scan_robot
+            cloud = self.cloud_xy if frame == 'map' else self.cloud_robot
+            received = self.cloud_received
+        if received is None or not len(cloud) or time.monotonic() - received > self.P('sensor_timeout'):
+            return scan
+        return np.vstack([scan, cloud])
+
+    def set_state(self, state, reason=''):
+        """Publish what this robot is doing (latched) for the fleet dispatcher."""
+        if (state, reason) == (self.state, self.state_reason):
+            return
+        self.state, self.state_reason = state, reason
+        self.state_pub.publish(String(data=json.dumps({'state': state, 'reason': reason})))
+        self.get_logger().info(f'State: {state}' + (f' ({reason})' if reason else ''))
+
     @staticmethod
     def _apply(tf, pts):
         tr, q = tf.transform.translation, tf.transform.rotation
@@ -229,7 +311,7 @@ class Pathfinder(Node):
     def lidar_mask(self, grid, robot_xy=None):
         """Lidar hits as a boolean grid (live obstacles, e.g. the red cart)."""
         mask = np.zeros(grid.shape, dtype=bool)
-        pts = self.scan_xy
+        pts = self.obstacles('map')
         if len(pts) and robot_xy is not None:
             d = np.hypot(pts[:, 0] - robot_xy[0], pts[:, 1] - robot_xy[1])
             pts = pts[d < self.P('lidar_plan_range')]
@@ -296,7 +378,7 @@ class Pathfinder(Node):
 
     def path_blocked(self, path, idx):
         """True if a live lidar hit sits within robot_radius of the path ahead."""
-        pts = self.scan_xy
+        pts = self.obstacles('map')
         if not len(pts):
             return False
         ahead, dist = [], 0.0
@@ -314,7 +396,7 @@ class Pathfinder(Node):
 
     def too_close(self, vx, vy):
         """Lidar safety stop: something within stop_distance in the direction of travel."""
-        pts = self.scan_robot
+        pts = self.obstacles('robot')
         speed = math.hypot(vx, vy)
         if not len(pts) or speed < 1e-3:
             return False
@@ -342,6 +424,7 @@ class Pathfinder(Node):
         self.get_logger().info(f'Goal: ({gx:.2f}, {gy:.2f}, {math.degrees(gyaw):.0f} deg)')
 
         def fail(text):
+            self.set_state('FAILED', text)
             self.get_logger().error(text)
             handle.abort()
             if hasattr(result, 'error_msg'):
@@ -349,11 +432,15 @@ class Pathfinder(Node):
             return result
 
         path, idx, last_ok = None, 0, time.time()
+        blocked_start = wait_start = None  # BLOCKED bookkeeping (monotonic seconds)
+        last_cmd = (0.0, 0.0)  # last commanded direction, robot frame
+        self.set_state('MOVING', f'goal ({gx:.2f}, {gy:.2f})')
         unavailable_since = None
         progress_pose, progress_at = None, None
         while rclpy.ok():
             if handle.is_cancel_requested:
                 handle.canceled()
+                self.set_state('IDLE', 'canceled')
                 self.get_logger().info('Goal canceled')
                 return result
             pose = self.robot_pose()
@@ -375,6 +462,7 @@ class Pathfinder(Node):
             if d_goal < self.P('xy_goal_tolerance') and abs(wrap(gyaw - yaw)) < self.P('yaw_goal_tolerance'):
                 self.stop()
                 self.get_logger().info('Goal reached')
+                self.set_state('IDLE', 'goal reached')
                 handle.succeed()
                 return result
 
@@ -388,12 +476,32 @@ class Pathfinder(Node):
             elif now - progress_at > self.P('progress_timeout'):
                 return fail('No navigation progress: check controllers, odometry and obstacles')
 
+            # ---- obstacle ahead? Wait first (people and robots usually move
+            # away), then replan around it. block_wait differs per robot.
+            blocked = path is not None and (self.path_blocked(path, idx) or self.too_close(*last_cmd))
+            if blocked:
+                self.stop()
+                now = time.monotonic()
+                if blocked_start is None:
+                    blocked_start = wait_start = now
+                    self.set_state('BLOCKED', 'obstacle ahead, waiting')
+                if now - blocked_start > self.P('blocked_timeout'):
+                    return fail('Blocked by an obstacle for too long')
+                progress_pose, progress_at = pose, now  # waiting is not "no progress"
+                if now - wait_start < self.P('block_wait'):
+                    time.sleep(period)
+                    continue
+                self.get_logger().info('Obstacle did not clear, replanning')
+                wait_start = now  # next replan no sooner than block_wait from now
+                path = None
+                self.set_state('REPLANNING', 'obstacle did not clear')
+            elif path is not None and blocked_start is not None:
+                blocked_start = wait_start = None
+                self.set_state('MOVING', 'path clear')
+
             # ---- (re)plan when needed
-            blocked = path is not None and self.path_blocked(path, idx)
-            if path is None or blocked:
-                if path is not None:
-                    self.get_logger().info('Obstacle on the path, replanning')
-                    self.stop()
+            if path is None:
+                self.stop()
                 path, msg = self.make_plan(pose, (gx, gy))
                 idx = 0
                 if path is None:
@@ -405,6 +513,8 @@ class Pathfinder(Node):
                     continue
                 last_ok = time.time()
                 self.get_logger().info(f'Path from ({x:.2f}, {y:.2f}): {path_length(path):.1f} m ({msg})')
+                if blocked_start is None:
+                    self.set_state('MOVING', 'following path')
 
             # ---- follow: closest point, then lookahead point
             window = path[idx:idx + 40]
@@ -431,9 +541,9 @@ class Pathfinder(Node):
             if not self.P('holonomic'):
                 vy = 0.0
                 vx = math.hypot(vmx, vmy) if abs(err) < 0.6 else 0.0
+            last_cmd = (vx, vy)  # intended direction; next cycle treats too-close as BLOCKED
             if self.too_close(vx, vy):
                 vx = vy = wz = 0.0
-                path = None            # force a replan with the latest scan
                 self.get_logger().warn('Too close to an obstacle, stopping', throttle_duration_sec=2.0)
 
             cmd = TwistStamped()
