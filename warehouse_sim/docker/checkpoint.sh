@@ -74,7 +74,7 @@ case "$command" in
             echo "=== $robot controllers ==="
             timeout 25s ros2 service call "/$robot/controller_manager/list_controllers" \
                 controller_manager_msgs/srv/ListControllers '{}' || true
-            for topic in sensors/lidar2d_0/scan platform/odom; do
+            for topic in sensors/lidar3d_0/points platform/odom; do
                 echo "=== $robot $topic ==="
                 timeout 15s ros2 topic echo --once --field header --qos-reliability best_effort \
                     "/$robot/$topic" || true
@@ -101,7 +101,7 @@ case "$command" in
         ;;
     graph)
         for robot in r100_0000 r100_0001; do
-            for topic in tf tf_static sensors/lidar2d_0/scan cmd_vel platform/cmd_vel; do
+            for topic in tf tf_static sensors/lidar3d_0/points sensors/lidar3d_0/flat_scan cmd_vel platform/cmd_vel; do
                 echo "=== /$robot/$topic endpoints ==="
                 ros2 topic info --verbose "/$robot/$topic" || true
             done

@@ -7,7 +7,8 @@ A drop-in replacement for Nav2's navigate_to_pose: it serves the same action
 
 Inputs
   map                       nav_msgs/OccupancyGrid  (map_server, from localization)
-  sensors/lidar2d_0/scan    sensor_msgs/LaserScan   (live obstacles + safety stop)
+  sensors/lidar3d_0/flat_scan  sensor_msgs/LaserScan (live obstacles + safety stop;
+                            the 3D lidar cloud flattened by pointcloud_to_laserscan)
   tf  map -> base_link      (AMCL)
   goal_pose                 geometry_msgs/PoseStamped (RViz "2D Goal Pose" button)
 Outputs
@@ -79,6 +80,7 @@ class Pathfinder(Node):
         p('lookahead', 0.6)
         p('xy_goal_tolerance', 0.15)
         p('yaw_goal_tolerance', 0.15)
+        p('scan_topic', 'sensors/lidar3d_0/flat_scan')
         p('stop_distance', 0.55)                # m from base_link: lidar safety stop
         # Half length/width (m) of a box around base_link whose lidar hits are
         # dropped: the simulated lidar is 360 deg and sees the robot's own body.
@@ -123,7 +125,7 @@ class Pathfinder(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
         self.create_subscription(OccupancyGrid, 'map', self.on_map, latched, callback_group=cb)
-        self.create_subscription(LaserScan, 'sensors/lidar2d_0/scan', self.on_scan,
+        self.create_subscription(LaserScan, self.P('scan_topic'), self.on_scan,
                                  qos_profile_sensor_data, callback_group=cb)
         self.create_subscription(PoseStamped, 'goal_pose', self.on_rviz_goal, 10, callback_group=cb)
         self.cmd_pub = self.create_publisher(TwistStamped, 'cmd_vel', 10)

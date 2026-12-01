@@ -1,9 +1,9 @@
 # AMCL for the Ridgeback. Copied from clearpath_nav2_demos/config/r100/localization.yaml
 # with two changes:
 #   robot_model_type  Omni instead of Differential: the Ridgeback strafes.
-#   laser_min_range   0.6 instead of -1: the simulated lidar is 360 deg and its
-#                     rear beams hit the robot's own body (up to ~0.5 m away).
-# scan_topic is rewritten to /<namespace>/sensors/lidar2d_0/scan by pathfinding.launch.py.
+#   laser_min_range   0.6 instead of -1: ignore hits on the robot's own body.
+#                     (The Velodyne's own minimum range is 0.9 m.)
+# scan_topic is rewritten to /<namespace>/sensors/lidar3d_0/flat_scan by pathfinding.launch.py.
 amcl:
   ros__parameters:
     alpha1: 0.2
@@ -42,7 +42,7 @@ amcl:
     z_max: 0.05
     z_rand: 0.5
     z_short: 0.05
-    scan_topic: sensors/lidar2d_0/scan
+    scan_topic: sensors/lidar3d_0/flat_scan
 
 map_saver:
   ros__parameters:
