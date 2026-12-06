@@ -13,7 +13,9 @@
     xy_goal_tolerance: 0.15    # m
     yaw_goal_tolerance: 0.15   # rad
     scan_topic: sensors/lidar3d_0/flat_scan  # flattened 3D lidar (pathfinding.launch.py)
-    stop_distance: 0.55        # m from robot centre: lidar emergency stop
+    stop_distance: 1.0         # m ahead of the robot centre, within robot_radius of the travel
+                               # direction: lidar emergency stop. The flattened Velodyne scan has
+                               # no returns closer than 0.9 m, so keep this above 0.9.
     self_filter: [0.45, 0.40]  # m, half length/width around the robot centre; lidar hits inside are its own body
     lidar_plan_range: 4.0      # m; lidar hits farther than this are not used for planning
     obstacle_check_ahead: 2.5  # m of path checked for new obstacles each cycle
