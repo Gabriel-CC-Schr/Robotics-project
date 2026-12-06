@@ -93,7 +93,7 @@ class Pathfinder(Node):
         p('xy_goal_tolerance', 0.15)
         p('yaw_goal_tolerance', 0.15)
         p('scan_topic', 'sensors/lidar3d_0/flat_scan')
-        p('stop_distance', 0.55)                # m from base_link: lidar safety stop
+        p('stop_distance', 1.0)  # m ahead of base_link: lidar safety stop (Velodyne sees >= 0.9 m)
         # Half length/width (m) of a box around base_link whose lidar hits are
         # dropped: the simulated lidar is 360 deg and sees the robot's own body.
         p('self_filter', [0.45, 0.40])
@@ -444,15 +444,19 @@ class Pathfinder(Node):
         return bool((d2.min(axis=1) < (0.8 * self.P('robot_radius')) ** 2).any())
 
     def too_close(self, vx, vy):
-        """Lidar safety stop: something within stop_distance in the direction of travel."""
+        """Lidar safety stop: something less than stop_distance ahead, inside the
+        corridor the robot is about to drive through (robot_radius either side of
+        the direction of travel). Obstacles beside the robot, such as a shelf it
+        is passing, do not count."""
         pts = self.obstacles('robot')
         speed = math.hypot(vx, vy)
         if not len(pts) or speed < 1e-3:
             return False
         ux, uy = vx / speed, vy / speed
-        near = np.hypot(pts[:, 0], pts[:, 1]) < self.P('stop_distance')
-        ahead = (pts[:, 0] * ux + pts[:, 1] * uy) > 0.0
-        return bool((near & ahead).any())
+        forward = pts[:, 0] * ux + pts[:, 1] * uy
+        lateral = np.abs(pts[:, 1] * ux - pts[:, 0] * uy)
+        return bool(((forward > 0.0) & (forward < self.P('stop_distance'))
+                     & (lateral < self.P('robot_radius'))).any())
 
     def execute(self, handle):
         self.active = True
