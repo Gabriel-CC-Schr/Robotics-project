@@ -16,10 +16,8 @@ platform:
         # EKF owns odom -> base_link. Two-robot Docker runners isolate Gazebo TF.
         publish_tf: true
 sensors:
-  lidar2d:
-    - model: hokuyo_ust
-      parent: chassis_link
-      xyz: [0.3922, 0.0, 0.1856]
+  # 3D lidar only (Velodyne VLP-16). Navigation uses a flattened copy of its
+  # point cloud: see src/pathfinding/launch/pathfinding.launch.py.
   lidar3d:
     - model: velodyne_lidar
       urdf_enabled: true

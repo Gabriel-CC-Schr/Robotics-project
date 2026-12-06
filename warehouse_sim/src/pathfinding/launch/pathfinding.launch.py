@@ -7,6 +7,7 @@ ros2 launch warehouse_pathfinding pathfinding.launch.py \
 world: ours | clearpath   (picks the blackout-zone list; obstacle world = ours)
 x/y/yaw: where the robot starts ON THE MAP, used as AMCL's initial pose.
 """
+import math
 import os
 
 import yaml
@@ -29,11 +30,36 @@ def _nodes(context):
     world = cfg('world')
     tf_remaps = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
 
+    # The robot only has a 3D lidar (Velodyne VLP-16, sensors/lidar3d_0/points).
+    # AMCL and the pathfinder take a LaserScan, so flatten every point between
+    # min_height and max_height above the floor (base_link is at floor level)
+    # into one 360 deg scan. This also catches obstacles above or below the old
+    # 2D lidar's single plane, e.g. shelf edges and cart tops.
+    flatten = Node(
+        package='pointcloud_to_laserscan', executable='pointcloud_to_laserscan_node',
+        name='lidar3d_flattener', namespace=ns, output='screen',
+        remappings=tf_remaps + [('cloud_in', 'sensors/lidar3d_0/points'),
+                                ('scan', 'sensors/lidar3d_0/flat_scan')],
+        parameters=[{
+            'use_sim_time': True,
+            'target_frame': 'base_link',
+            'transform_tolerance': 0.05,
+            'min_height': 0.10,          # m; drops floor returns
+            'max_height': 2.00,          # m; anything the robot could hit
+            'angle_min': -math.pi,
+            'angle_max': math.pi,
+            'angle_increment': math.radians(0.4),   # VLP-16 horizontal resolution in sim
+            'scan_time': 0.05,           # 20 Hz
+            'range_min': 0.9,            # VLP-16 sim minimum range
+            'range_max': 30.0,
+            'use_inf': True,
+        }])
+
     # Same as clearpath_nav2_demos/launch/localization.launch.py, but with our
     # AMCL parameters (see config/localization.yaml).
     amcl_params = RewrittenYaml(
         source_file=os.path.join(share, 'config', 'localization.yaml'),
-        param_rewrites={'scan_topic': f'/{ns}/sensors/lidar2d_0/scan'},
+        param_rewrites={'scan_topic': f'/{ns}/sensors/lidar3d_0/flat_scan'},
         convert_types=True)
     localization = GroupAction([
         PushRosNamespace(ns),
@@ -56,7 +82,7 @@ def _nodes(context):
             'block_wait': float(cfg('block_wait')),
         }])
 
-    actions = [localization, TimerAction(period=3.0, actions=[pathfinder])]
+    actions = [flatten, localization, TimerAction(period=3.0, actions=[pathfinder])]
 
     # Each world has its own pickup/delivery stations.
     stations_file = {'clearpath': 'stations_clearpath.yaml', 'ours': 'stations.yaml'}[world]

@@ -122,11 +122,25 @@ jarvis plan ours 0 -7.65 0 7.65     # offline A* (no ROS), saves plan.png in the
 
 `nav` builds `src/interfaces`, `src/mission` and `src/pathfinding` inside the container (cached in the `warehouse_robot_ws` Docker volume), then starts AMCL, the A* pathfinder and, in our worlds, the mission manager. See `src/pathfinding/README.md` for how the planner works.
 
+### Two robots with jarvis
+
+```bash
+jarvis robots nav                        # terminal 1: two robots + navigation
+jarvis goal robot1 2 0                   # terminal 2
+jarvis goal robot2 -3 1.5 1.57           # optional yaw in radians
+jarvis goal robot1 2 0 robot2 -3 1.5     # both drive at the same time
+jarvis where robot2
+
+jarvis robots nav x1:=-4.0 y1:=0.0 x2:=4.0 y2:=0.0   # spawn them 8 m apart instead
+```
+
+`jarvis robots nav` starts both robots in Clearpath's warehouse: `robot1` (`config/robot.yaml`, namespace `r100_0000`) at (0, 0) and `robot2` (`config/robot2.yaml`, namespace `r100_0001`) at (2, 0). Change the spawn poses with `x1:= y1:= yaw1:= x2:= y2:= yaw2:=`. Wait until both pathfinders are up before sending goals. Several goals in one command run at the same time, and Ctrl+C cancels all of them. A goal without a robot name goes to `robot1`. The robots don't avoid each other yet, so send them to goals whose paths don't cross. Build the Docker image first (`jarvis rebuild`); `jarvis robots` won't build it for you.
+
 `jarvis` picks the first Gazebo it finds: `/opt/ros/jazzy`, then the `gz-harmonic` micromamba env, then Docker. Force one with `JARVIS_BACKEND=ros|mamba|docker`, and check the choice with `jarvis backend`. Only one world can run at a time; `jarvis` refuses to start a second one.
 
 ### Running the robot
 
-`jarvis robot` (or `jarvis ridgeback`) runs the Clearpath robot described in `config/robot.yaml` (a Ridgeback `r100` with a Hokuyo 2D lidar). It runs in Docker because the Clearpath simulator packages are only available for ROS 2 Jazzy on Ubuntu 24.04. Install Docker and build the image once with `./warehouse_sim/bin/install.sh --docker`.
+`jarvis robot` (or `jarvis ridgeback`) runs the Clearpath robot described in `config/robot.yaml` (a Ridgeback `r100` with a Velodyne VLP-16 3D lidar). It runs in Docker because the Clearpath simulator packages are only available for ROS 2 Jazzy on Ubuntu 24.04. Install Docker and build the image once with `./warehouse_sim/bin/install.sh --docker`.
 
 ```bash
 jarvis robot                         # robot in the obstacle world, no navigation
@@ -134,7 +148,7 @@ jarvis robot ours                    # robot in our warehouse without the cart
 jarvis robot x:=-4.0 y:=0.0 yaw:=0.0 rviz:=true   # custom spawn pose, open RViz
 ```
 
-The robot spawns in pickup zone A at (0, -7.65), facing the delivery zone, because the centre of the map is blocked by the cart in the obstacle world. Its ROS topics live under `/r100_0000/`, for example `sensors/lidar2d_0/scan`, `sensors/imu_0/data` and `platform/odom`. To drive it from a second terminal:
+The robot spawns in pickup zone A at (0, -7.65), facing the delivery zone, because the centre of the map is blocked by the cart in the obstacle world. Its ROS topics live under `/r100_0000/`, for example `sensors/lidar3d_0/points` (3D point cloud), `sensors/lidar3d_0/flat_scan` (the cloud flattened to a 2D scan for navigation; only while navigation runs), `sensors/imu_0/data` and `platform/odom`. To drive it from a second terminal:
 
 ```bash
 jarvis shell
@@ -196,10 +210,11 @@ one CMake build worker to reduce peak memory use.
 Namespaces are `/r100_0000` and `/r100_0001`, each with its own `tf`, `tf_static`,
 `navigate_to_pose`, `goal_pose`, and (when enabled) `deliver`. Set RViz's goal
 tool topic to `/r100_0000/goal_pose` or `/r100_0001/goal_pose` to select a robot.
-Use the selected namespace's TF topics for RViz as well. The older `jarvis
-shell/goal/deliver` commands target the single-robot container only. For this
-runner, use `docker exec -it ridgeback-two-robots-nav bash`, then source
-`/opt/ros/jazzy/setup.bash` and `/root/ws/install/setup.bash`.
+Use the selected namespace's TF topics for RViz as well.
+
+`jarvis robots nav` starts the same runner, and `jarvis goal/where/deliver/shell`
+work with whichever robot container is running; see
+[Two robots with jarvis](#two-robots-with-jarvis).
 
 The two-robot Docker runners use the EKF for `odom -> base_link`. Their launch
 generation redirects each Gazebo odometry TF bridge to
@@ -270,7 +285,7 @@ docker exec -it ridgeback-sim bash
 source /opt/ros/jazzy/setup.bash
 ros2 control list_controllers -c /r100_0000/controller_manager
 timeout 10s ros2 topic echo --once --qos-reliability best_effort \
-  /r100_0000/sensors/lidar2d_0/scan sensor_msgs/msg/LaserScan
+  /r100_0000/sensors/lidar3d_0/points sensor_msgs/msg/PointCloud2
 timeout 10s ros2 topic echo --once /r100_0000/platform/odom nav_msgs/msg/Odometry
 timeout 10s ros2 run tf2_ros tf2_echo odom base_link --ros-args \
   -r /tf:=/r100_0000/tf -r /tf_static:=/r100_0000/tf_static \
@@ -341,5 +356,5 @@ ros2 launch "$PWD/launch/two_robot_nav.launch.py" mission:=false
 
 Both robots still need live localization and navigation verification. Valid
 static-map routes and passing unit tests do not establish these milestones.
-Velodyne and AprilTag integration are deferred while validating two-robot
-operation; the existing Hokuyo sensor configuration remains in use.
+Each robot uses a Velodyne VLP-16 3D lidar (the Hokuyo 2D lidar was removed);
+AprilTag integration is deferred.
