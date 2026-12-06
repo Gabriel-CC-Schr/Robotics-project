@@ -26,7 +26,9 @@
 
     # Velodyne (3D lidar) obstacles. Points between these heights above base_link
     # are flattened to 2D and treated like 2D lidar hits. Check the cloud in RViz.
-    use_cloud: true
+    # Off: pathfinding.launch.py already flattens the Velodyne into scan_topic
+    # (pointcloud_to_laserscan), so reading the raw cloud here would be duplicate work.
+    use_cloud: false
     cloud_topic: sensors/lidar3d_0/points   # check: ros2 topic list | grep lidar3d
     cloud_min_z: 0.10         # m; drops the floor
     cloud_max_z: 1.80         # m; ignores the ceiling and high racking
