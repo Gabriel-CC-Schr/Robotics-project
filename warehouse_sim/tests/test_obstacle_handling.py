@@ -126,6 +126,21 @@ class BlockedTests(unittest.TestCase):
         self.assertEqual(states(node)[-1], 'FAILED')
 
 
+class SafetyStopTests(unittest.TestCase):
+    def test_stop_only_for_obstacles_in_the_corridor_ahead(self):
+        node = with_params(pathfinder(), stop_distance=1.0)  # robot_radius 0.45 from the helper
+        cases = [([0.95, 0.1], (0.5, 0.0), True),    # person straight ahead
+                 ([0.3, 0.9], (0.5, 0.0), False),    # shelf beside the robot
+                 ([0.7, 0.6], (0.5, 0.0), False),    # ahead but outside the robot's width
+                 ([-0.95, 0.0], (0.5, 0.0), False),  # behind
+                 ([0.1, 0.95], (0.0, 0.5), True),    # strafing left toward a person
+                 ([1.5, 0.0], (0.5, 0.0), False)]    # beyond stop_distance
+        for point, (vx, vy), expected in cases:
+            with self.subTest(point=point, direction=(vx, vy)):
+                node.scan_robot = np.array([point])
+                self.assertEqual(node.too_close(vx, vy), expected)
+
+
 class FleetStateTests(unittest.TestCase):
     def test_robot_nav_state_is_tracked_and_bad_messages_ignored(self):
         node = dispatcher()
