@@ -11,7 +11,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import numpy as np
 from geometry_msgs.msg import PoseStamped, TransformStamped
@@ -46,7 +46,8 @@ def pathfinder():
                   progress_distance=0.1, progress_yaw=0.15,
                   xy_goal_tolerance=0.15, yaw_goal_tolerance=0.15,
                   lookahead=0.6, max_linear_speed=0.5, max_angular_speed=1.0,
-                  holonomic=True, block_wait=2.0, blocked_timeout=60.0)
+                  holonomic=True, block_wait=2.0, blocked_timeout=60.0,
+                  speed_zones_enabled=True)
     node.P = params.__getitem__
     node.lock = threading.Lock()
     node.active = False
@@ -56,6 +57,9 @@ def pathfinder():
     node.cloud_received = None
     node.state = node.state_reason = None
     node.state_pub = Mock()
+    node.speed_zones = []
+    node.speed_zone_status = None
+    node.speed_status_pub = Mock()
     node.get_logger = Mock(return_value=Mock())
     node.get_clock = Mock(return_value=NS(now=lambda: Time(seconds=10, clock_type=ClockType.ROS_TIME)))
     node.publish_costmap = Mock()
@@ -86,6 +90,9 @@ class NavigationTests(unittest.TestCase):
         goal.pose.orientation.w = 1.0
         handle = NS(request=NS(pose=goal), is_cancel_requested=False,
                     abort=Mock(), succeed=Mock(), publish_feedback=Mock())
+        events = Mock()
+        events.attach_mock(handle.abort, 'abort')
+        events.attach_mock(node.stop, 'stop')
         with patch.object(pf.rclpy, 'ok', return_value=True), \
              patch.object(pf.time, 'sleep'), \
              patch.object(pf.time, 'monotonic', side_effect=[0.0, 31.0]):
@@ -93,7 +100,8 @@ class NavigationTests(unittest.TestCase):
         handle.abort.assert_called_once()
         handle.succeed.assert_not_called()
         self.assertIn('No navigation progress', result.error_msg)
-        node.stop.assert_called_once()
+        # Planning may also stop first; the abort must be followed by a stop.
+        self.assertEqual(events.mock_calls[-2:], [call.abort(), call.stop()])
         self.assertFalse(node.active)
 
     def test_translation_or_rotation_keeps_progress_deadline_alive(self):
