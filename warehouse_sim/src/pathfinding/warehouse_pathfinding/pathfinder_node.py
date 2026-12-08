@@ -51,6 +51,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from .planner import (GridMap, build_cost_grid, densify, downsample_occupancy,
                       path_length, plan)
 from .zones import load_zones
+from .speed_zones import load_speed_zones, speed_limit_at
 
 
 def yaw_of(q):
@@ -80,6 +81,8 @@ class Pathfinder(Node):
         p = self.declare_parameter
         p('world', 'ours')                      # key in the zones file
         p('zones_file', '')
+        p('speed_zones_file', '')
+        p('speed_zones_enabled', True)
         p('map_frame', 'map')
         p('base_frame', 'base_link')
         p('plan_resolution', 0.10)              # m; map is max-pooled to this
@@ -131,6 +134,11 @@ class Pathfinder(Node):
         self.get_logger().info(
             f'{len(self.zones)} blackout zone(s) for world "{self.P("world")}": '
             + ', '.join(z.name for z in self.zones))
+        self.speed_zones = load_speed_zones(self.P('speed_zones_file'), self.P('world'))
+        self.speed_zone_status = None
+        self.get_logger().info(
+            f'{len(self.speed_zones)} speed zone(s): '
+            + ', '.join(f'{z.name} ({z.max_speed:.2f} m/s)' for z in self.speed_zones))
 
         self.lock = threading.Lock()
         self.grid = None          # GridMap at plan resolution
@@ -161,6 +169,8 @@ class Pathfinder(Node):
         self.cmd_pub = self.create_publisher(TwistStamped, 'cmd_vel', 10)
         self.path_pub = self.create_publisher(Path, 'plan', latched)
         self.zone_pub = self.create_publisher(MarkerArray, 'blackout_zones', latched)
+        self.speed_marker_pub = self.create_publisher(MarkerArray, 'speed_zones', latched)
+        self.speed_status_pub = self.create_publisher(String, 'speed_zone_status', latched)
         self.cost_pub = self.create_publisher(OccupancyGrid, 'pathfinding/costmap', latched)
         # What this robot is doing (IDLE, MOVING, BLOCKED, REPLANNING, FAILED), as
         # JSON {state, reason}; the fleet dispatcher shows it in /fleet/status.
@@ -381,6 +391,22 @@ class Pathfinder(Node):
         xa, ya = np.array([x]), np.array([y])
         return next((z.name for z in self.zones if z.contains(xa, ya)[0]), None)
 
+    def apply_speed_zones(self, requested_speed, x, y):
+        enabled = self.P('speed_zones_enabled')
+        limit, names = speed_limit_at(
+            x, y, self.P('max_linear_speed'), self.speed_zones if enabled else [])
+        status = (enabled, limit, names)
+        if status != self.speed_zone_status:
+            self.speed_zone_status = status
+            self.speed_status_pub.publish(String(data=json.dumps({
+                'enabled': enabled, 'zones': list(names), 'max_linear_speed': limit})))
+            area = ', '.join(names) if names else 'normal travel'
+            if not enabled:
+                area = 'speed zones disabled'
+            self.get_logger().info(f'Speed limit: {limit:.2f} m/s ({area})')
+        # The existing goal approach can request an even slower speed.
+        return min(requested_speed, limit)
+
     # ------------------------------------------------------------- action
     def on_goal(self, goal):
         if goal.pose.header.frame_id != self.P('map_frame'):
@@ -577,6 +603,7 @@ class Pathfinder(Node):
             dx, dy = look[0] - x, look[1] - y
             dist = math.hypot(dx, dy)
             speed = min(self.P('max_linear_speed'), 0.8 * d_goal)
+            speed = self.apply_speed_zones(speed, x, y)
             if d_goal < self.P('xy_goal_tolerance'):
                 speed = 0.0
             vmx, vmy = (dx / dist * speed, dy / dist * speed) if dist > 1e-6 else (0.0, 0.0)
@@ -648,6 +675,33 @@ class Pathfinder(Node):
             label.text = f'BLACKOUT: {z.name}'
             arr.markers += [outline, label]
         self.zone_pub.publish(arr)
+        self.publish_speed_zones(stamp)
+
+    def publish_speed_zones(self, stamp):
+        arr = MarkerArray()
+        # Clear old markers when zones are switched off for comparison runs.
+        arr.markers.append(Marker(action=Marker.DELETEALL))
+        if self.P('speed_zones_enabled'):
+            for i, zone in enumerate(self.speed_zones):
+                outline = Marker()
+                outline.header.frame_id, outline.header.stamp = self.P('map_frame'), stamp
+                outline.ns, outline.id = 'speed_zone_outline', i
+                outline.type, outline.action = Marker.LINE_STRIP, Marker.ADD
+                outline.pose.orientation.w = 1.0
+                outline.scale.x = 0.08
+                outline.color.r, outline.color.g, outline.color.a = 1.0, 0.65, 1.0
+                outline.points = [Point(x=x, y=y, z=0.07) for x, y in zone.outline()]
+                label = Marker()
+                label.header = outline.header
+                label.ns, label.id = 'speed_zone_label', i
+                label.type, label.action = Marker.TEXT_VIEW_FACING, Marker.ADD
+                label.pose.position.x, label.pose.position.y = zone.center
+                label.pose.position.z, label.pose.orientation.w = 0.6, 1.0
+                label.scale.z = 0.35
+                label.color.r, label.color.g, label.color.a = 1.0, 0.65, 1.0
+                label.text = f'{zone.name}: {zone.max_speed:.2f} m/s'
+                arr.markers.extend([outline, label])
+        self.speed_marker_pub.publish(arr)
 
     def publish_costmap(self, grid, cost):
         msg = OccupancyGrid()
