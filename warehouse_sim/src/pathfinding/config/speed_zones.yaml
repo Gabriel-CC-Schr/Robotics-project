@@ -1,0 +1,13 @@
+# Demonstration policy: slower travel near a documented pickup station.
+# Coordinates are map-frame metres, matching stations_clearpath.yaml.
+# Rectangles include their boundaries and test the localized robot CENTRE.
+# Limits apply to commanded linear speed; they do not change forbidden areas.
+clearpath:
+  - name: pickup_A_approach
+    type: rect
+    center: [-5.0, -13.0]
+    size: [2.0, 4.0]          # x: -6 to -4; y: -15 to -11
+    max_speed: 0.30          # m/s; 40% below the normal 0.50 m/s maximum
+
+# No demonstration zone has been chosen for the older primitive world.
+ours: []
