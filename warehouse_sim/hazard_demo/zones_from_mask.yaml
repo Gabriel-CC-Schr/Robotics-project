@@ -1,0 +1,33 @@
+clearpath:
+- name: original_keepout_001
+  type: rect
+  center:
+  - 1.725
+  - -13.253
+  size:
+  - 5.75
+  - 17.5
+- name: original_keepout_002
+  type: rect
+  center:
+  - -5.65
+  - -12.128
+  size:
+  - 5.5
+  - 18.75
+- name: original_keepout_003
+  type: rect
+  center:
+  - 4.35
+  - -3.503
+  size:
+  - 11.0
+  - 2.0
+- name: original_keepout_004
+  type: rect
+  center:
+  - 7.1
+  - 2.872
+  size:
+  - 5.5
+  - 10.75

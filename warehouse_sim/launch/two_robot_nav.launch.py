@@ -19,6 +19,7 @@ def generate_launch_description():
         DeclareLaunchArgument("world", default_value=str(sim_dir / "worlds/clearpath_warehouse")),
         DeclareLaunchArgument("world_name", default_value="warehouse"),
         DeclareLaunchArgument("map", default_value=str(sim_dir / "maps/warehouse_map_clean.yaml")),
+        DeclareLaunchArgument("zones", default_value=""),
         DeclareLaunchArgument("setup_path_1", default_value=str(Path.home() / "clearpath1") + "/"),
         DeclareLaunchArgument("setup_path_2", default_value=str(Path.home() / "clearpath2") + "/"),
         DeclareLaunchArgument("generate", default_value="true", choices=["true", "false"]),
@@ -48,6 +49,7 @@ def generate_launch_description():
             launch_arguments={
                 "world": "clearpath",
                 "map": cfg("map"),
+                "zones": cfg("zones"),
                 "setup_path": cfg(f"setup_path_{index}"),
                 "x": cfg(f"x{index}"),
                 "y": cfg(f"y{index}"),

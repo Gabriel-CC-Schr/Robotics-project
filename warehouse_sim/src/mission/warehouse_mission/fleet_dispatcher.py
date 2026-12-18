@@ -20,6 +20,11 @@ from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
 from std_msgs.msg import String
+import numpy as np
+from nav_msgs.msg import OccupancyGrid
+from warehouse_pathfinding.planner import (GridMap, build_cost_grid, downsample_occupancy,
+                                           path_length, plan)
+from warehouse_pathfinding.zones import load_zones
 from tf2_ros import Buffer, TransformException, TransformListener
 
 
@@ -69,6 +74,17 @@ class FleetDispatcher(Node):
         self.pose_timeout = self.declare_parameter('pose_timeout', 1.0).value
         self.accept_timeout = self.declare_parameter('accept_timeout', 30.0).value
         self.task_timeout = self.declare_parameter('task_timeout', 600.0).value
+        # Opt-in demo mode. Default reproduces Santosh's working dispatcher.
+        self.selection_mode = self.declare_parameter('selection_mode', 'distance').value
+        if self.selection_mode not in ('distance', 'astar'):
+            raise ValueError('selection_mode must be distance or astar')
+        self.zones_file = self.declare_parameter('zones_file', '').value
+        self.zone_world = self.declare_parameter('zone_world', 'clearpath').value
+        self.route_grid = None
+        self.route_cost = None
+        self.route_zones = []
+        if self.selection_mode == 'astar':
+            self.route_zones = load_zones(self.zones_file, self.zone_world)
         names = self.get_parameter('robots').value
         if len(set(names)) != len(names) or not names or any('/' in n or not n for n in names):
             raise ValueError('robots must be distinct simple namespace names')
@@ -90,9 +106,49 @@ class FleetDispatcher(Node):
                 buffer, node, TransformListener(buffer, node))
             self.create_subscription(GoalStatusArray, f'/{name}/navigate_to_pose/_action/status',
                                      lambda msg, name=name: self.on_robot_status(name, msg), latched)
+        if self.selection_mode == 'astar':
+            # Same latched map used by Robot 1's pathfinder. Both use same map.
+            self.create_subscription(OccupancyGrid, f'/{names[0]}/map',
+                                     self.on_map, latched)
         self.create_subscription(String, '/fleet/tasks', self.on_task, 10)
         self.create_timer(1.0, self.tick)
-        self.emit('ready', reason='Straight-line assignment; navigation validates reachability')
+        self.emit('ready', reason=f'Assignment mode: {self.selection_mode}; zones={len(self.route_zones)}')
+
+    def on_map(self, message):
+        """Cache the same static inflated cost grid used by pathfinder_node."""
+        info = message.info
+        fine = np.asarray(message.data, dtype=np.int8).reshape(info.height, info.width)
+        factor = max(1, int(round(0.10 / info.resolution)))
+        grid = GridMap(downsample_occupancy(fine, factor),
+                       info.resolution * factor,
+                       info.origin.position.x, info.origin.position.y)
+        cost = build_cost_grid(grid, self.route_zones,
+                               robot_radius=0.45, safety_margin=0.60,
+                               unknown_is_free=False)
+        self.route_grid, self.route_cost = grid, cost
+        self.get_logger().info(f'A* dispatcher map ready: {grid.shape}, '
+                               f'zones={len(self.route_zones)}')
+
+    def select_robot(self, poses, goal_xy):
+        """Return (name, selection_reason); fail closed if no valid A* route."""
+        if self.selection_mode == 'distance':
+            name = min(poses, key=lambda n: (math.dist(poses[n], goal_xy), n))
+            return name, f'{name}; straight-line distance, not shortest planned path'
+        if self.route_grid is None:
+            raise ValueError('A* dispatcher map not received; retry after map ready')
+        routes = {}
+        for name, start_xy in poses.items():
+            points, explanation = plan(self.route_grid, self.route_cost,
+                                       start_xy, goal_xy)
+            if points is not None:
+                routes[name] = path_length(points)
+            else:
+                self.get_logger().warn(f'No static A* route for {name}: {explanation}')
+        if not routes:
+            raise ValueError('No available robot has a static A* route to goal')
+        name = min(routes, key=lambda n: (routes[n], n))
+        metrics = ', '.join(f'{n}={d:.2f}m' for n, d in sorted(routes.items()))
+        return name, f'{name}; shortest A* route ({metrics}); zones={len(self.route_zones)}'
 
     def available_poses(self):
         poses = {}
@@ -148,7 +204,12 @@ class FleetDispatcher(Node):
             task.state, task.reason = 'rejected', 'No available robot with fresh map TF and action server'
             self.emit('rejected', item, task.reason)
             return
-        name = min(poses, key=lambda n: (math.dist(poses[n], pose[:2]), n))
+        try:
+            name, assignment_reason = self.select_robot(poses, pose[:2])
+        except ValueError as error:
+            task.state, task.reason = 'rejected', str(error)
+            self.emit('rejected', item, task.reason)
+            return
         robot = self.robots[name]
         robot.item = item  # Reserve before sending; callbacks cannot double assign.
         task.robot = name
@@ -158,7 +219,7 @@ class FleetDispatcher(Node):
         goal_pose.pose.position.x, goal_pose.pose.position.y = pose[:2]
         goal_pose.pose.orientation.z = math.sin(pose[2] / 2)
         goal_pose.pose.orientation.w = math.cos(pose[2] / 2)
-        self.emit('assigned', item, f'{name}; straight-line distance, not shortest planned path')
+        self.emit('assigned', item, assignment_reason)
         try:
             future = robot.client.send_goal_async(NavigateToPose.Goal(pose=goal_pose))
             future.add_done_callback(lambda future: self.on_response(task, future))
